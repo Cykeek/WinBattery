@@ -10,9 +10,12 @@ pub mod charging;
 pub mod classify;
 pub mod conflict;
 pub mod diagnostics;
+pub mod history;
 pub mod ipc;
 pub mod policy;
 pub mod provider;
+pub mod rate;
+pub mod seal;
 pub mod ticker;
 
 /// Current wall-clock time as Unix milliseconds.

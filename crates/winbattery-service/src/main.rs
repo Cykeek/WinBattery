@@ -11,6 +11,7 @@ mod engine;
 mod log;
 mod pipe;
 mod provider;
+mod record;
 mod service;
 mod service_host;
 mod settings;

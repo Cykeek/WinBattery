@@ -4,7 +4,9 @@ use crate::bios::{BiosFeature, BiosInventory};
 use crate::charge::ChargeState;
 use crate::charging::ChargingReport;
 use crate::conflict::{ConflictResolution, ConflictState};
+use crate::history::DayBucket;
 use crate::policy::{BiosPolicy, EffectiveMode};
+use crate::rate::RateSeries;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\WinBattery";
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -57,7 +59,42 @@ pub struct StatusSnapshot {
     /// firmware was asked to do.
     #[serde(default)]
     pub charging: ChargingReport,
+    /// The measured rate over the last quarter of an hour, one point per step.
+    #[serde(default)]
+    pub rate: RateSeries,
+    /// One row per local day ending today, oldest first. A row with zero
+    /// samples is a day the service did not record, not a day at zero.
+    #[serde(default)]
+    pub history: Vec<DayBucket>,
+    /// What the service can vouch for about its own daily record.
+    #[serde(default)]
+    pub record: RecordStatus,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    /// No record file yet: the service has not saved an hour of data.
+    #[default]
+    Absent,
+    /// The bytes match the seal the service wrote.
+    Sealed,
+    /// The bytes and the seal disagree: the record was edited after it was written.
+    Modified,
+    /// A file exists but its seal cannot be read.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecordStatus {
+    pub state: RecordState,
+    pub seq: u64,
+    pub saved_at_ms: u64,
+    /// When an earlier record failed its seal. Carried inside the record, so a
+    /// tampered day is remembered after the service recovers from it.
+    #[serde(default)]
+    pub incident_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

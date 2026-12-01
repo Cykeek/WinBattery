@@ -30,8 +30,9 @@ use prefs::ExitBehavior;
 use winbattery_core::charge::ChargeMode;
 use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
 use winbattery_core::conflict::{ConflictResolution, ConflictState, DegradedReason};
-use winbattery_core::ipc::{Request, Response, StatusSnapshot};
+use winbattery_core::ipc::{RecordState, Request, Response, StatusSnapshot};
 use winbattery_core::policy::{BiosPolicy, EffectiveMode};
+use winbattery_core::rate::RateSeries;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -555,6 +556,9 @@ impl WinBattery {
 
         content
             .child(hero(status, p, m.display))
+            // What the pack is doing right now, then the rule, then the record.
+            // The graph is read-only: nothing here writes firmware.
+            .child(rate_card(status, p))
             // The two controls sit side by side once the page can afford it:
             // the band is the action, the firmware card is its explanation.
             .child(flow(
@@ -565,6 +569,7 @@ impl WinBattery {
                 m.columns,
                 m.gap,
             ))
+            .child(daily_card(status, p))
     }
 
     /// The one card that must never be optimistic: it names the state the app
@@ -1425,6 +1430,337 @@ fn contradiction_line(report: &ChargingReport) -> String {
     format!("Held, but {detail}")
 }
 
+/// The rate card: what the pack is actually doing over the last quarter hour.
+/// The line is drawn from measurements only; a minute the service was not
+/// running stays blank instead of being bridged.
+fn rate_card(status: &StatusSnapshot, p: Palette) -> Div {
+    let series = &status.rate;
+    let current = series.points.last().map(|point| point.percent_per_hour);
+    let (value, unit) = match current {
+        Some(value) => (format!("{value:.1}"), "%/h"),
+        None => ("Collecting".to_string(), ""),
+    };
+    let color = match current {
+        Some(value) if value >= 0.0 => p.accent,
+        Some(_) => p.text,
+        None => p.muted,
+    };
+    let state = match status.charging.flow {
+        ChargeFlow::Charging => "charging",
+        ChargeFlow::Held => "held at the limit",
+        ChargeFlow::Discharging => "on battery",
+        ChargeFlow::Idle => "idle",
+        ChargeFlow::Unknown => "measuring",
+    };
+    let subtitle = if status.state.is_none() {
+        "No battery reading yet.".to_string()
+    } else if current.is_some() {
+        format!("{state} · measured over the last 15 minutes")
+    } else {
+        format!("{state} · a rate needs a few minutes of readings")
+    };
+
+    card(p).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(txt("Charge rate", 14, p.text).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_1()
+                            .child(txt(value, 20, color).font_weight(FontWeight::SEMIBOLD))
+                            .child(txt(unit, 13, p.muted)),
+                    ),
+            )
+            .child(rate_chart(series, p))
+            .child(txt(subtitle, 11, p.muted)),
+    )
+}
+
+/// Bars either side of a zero line: gains above, losses below. The scale is
+/// floored so a quiet pack is not drawn as a violent one.
+fn rate_chart(series: &RateSeries, p: Palette) -> Div {
+    const BARS: usize = 48;
+    const HALF: f32 = 30.0;
+
+    let mut slots: Vec<Option<f32>> = vec![None; BARS];
+    if let Some(newest) = series.points.last().map(|point| point.at_ms) {
+        let window = series.window_ms.max(1);
+        for point in &series.points {
+            let age = newest.saturating_sub(point.at_ms);
+            if age > window {
+                continue;
+            }
+            let index = BARS - 1 - ((age * BARS as u64 / window) as usize).min(BARS - 1);
+            slots[index] = Some(point.percent_per_hour);
+        }
+    }
+    let peak = slots
+        .iter()
+        .flatten()
+        .fold(0.0f32, |peak, value| peak.max(value.abs()))
+        .max(5.0);
+
+    div()
+        .relative()
+        .w_full()
+        .h(px(64.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .h_full()
+                .w_full()
+                .children(slots.into_iter().map(|slot| {
+                    let (up, down) = match slot {
+                        Some(value) if value > 0.0 => ((value / peak * HALF).max(2.0), 0.0),
+                        Some(value) if value < 0.0 => (0.0, ((-value) / peak * HALF).max(2.0)),
+                        Some(_) => (0.0, 0.0),
+                        None => (0.0, 0.0),
+                    };
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .child(
+                                    div().w_full().h(px(up)).rounded(px(2.0)).bg(rgba(p.accent)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .justify_start()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(down))
+                                        .rounded(px(2.0))
+                                        .bg(rgba(p.muted)),
+                                ),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(31.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(1.0))
+                .bg(rgba(p.border)),
+        )
+}
+
+/// The daily card. One column per calendar day, gains above the line and
+/// losses below it. A day the service did not run is drawn empty and labelled
+/// dim: a zero bar would claim the pack did nothing, and it was not watching.
+fn daily_card(status: &StatusSnapshot, p: Palette) -> Div {
+    const HALF: f32 = 44.0;
+    let days = &status.history;
+    let peak = days
+        .iter()
+        .filter(|day| day.samples > 0)
+        .map(|day| day.charged.max(day.discharged))
+        .fold(0.0f32, f32::max)
+        .max(5.0);
+    let count = days.len();
+
+    let chart = div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(96.0))
+        .w_full()
+        .children(days.iter().map(|day| {
+            let (up, down) = if day.samples == 0 {
+                (0.0, 0.0)
+            } else {
+                (
+                    (day.charged / peak * HALF).max(if day.charged > 0.0 { 2.0 } else { 0.0 }),
+                    (day.discharged / peak * HALF).max(if day.discharged > 0.0 {
+                        2.0
+                    } else {
+                        0.0
+                    }),
+                )
+            };
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(34.0))
+                                .h(px(up))
+                                .rounded(px(3.0))
+                                .bg(rgba(p.accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_start()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(34.0))
+                                .h(px(down))
+                                .rounded(px(3.0))
+                                .bg(rgba(p.muted)),
+                        ),
+                )
+        }))
+        .child(
+            div()
+                .absolute()
+                .top(px(47.5))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(1.0))
+                .bg(rgba(p.border)),
+        );
+
+    let labels =
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .children(days.iter().enumerate().map(|(index, day)| {
+                let today = index + 1 == count;
+                let label = if today {
+                    "Today".to_string()
+                } else {
+                    day_of_month(&day.day)
+                };
+                let color = if day.samples == 0 {
+                    p.muted
+                } else if today {
+                    p.text
+                } else {
+                    p.muted
+                };
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .child(txt(label, 10, color))
+            }));
+
+    let caption = match days.last() {
+        None => "No day recorded yet.".to_string(),
+        Some(day) if day.samples == 0 => {
+            "Today is not recorded yet; the record fills as the service reads.".to_string()
+        }
+        Some(day) => format!(
+            "Today +{:.0} % charged · {:.0} % discharged · {}",
+            day.charged,
+            day.discharged,
+            on_battery(day.bat_ms),
+        ),
+    };
+    // The record is written only by the service, and the seal proves it was
+    // not edited afterwards. When that proof fails, the card says so instead
+    // of quietly drawing a line the owner cannot trust.
+    let integrity = match status.record.state {
+        RecordState::Modified | RecordState::Unreadable => Some(
+            "The saved record did not match its seal. The old file was kept aside and a new record started, so earlier days are not shown."
+                .to_string(),
+        ),
+        _ if status.record.incident_at_ms > 0 => Some(
+            "The saved record was changed outside WinBattery. The old file was kept aside; only the days after that change are shown."
+                .to_string(),
+        ),
+        _ => None,
+    };
+
+    card(p).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(txt("Daily charge", 14, p.text).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(legend("charged", p.accent, p))
+                            .child(legend("discharged", p.muted, p)),
+                    ),
+            )
+            .child(chart)
+            .child(labels)
+            .child(txt(caption, 11, p.muted))
+            .when_some(integrity, |this, line| this.child(txt(line, 11, p.muted))),
+    )
+}
+
+fn legend(label: &'static str, color: u32, p: Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgba(color)))
+        .child(txt(label, 10, p.muted))
+}
+
+fn day_of_month(day: &str) -> String {
+    day.rsplit('-')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .map(|date| date.to_string())
+        .unwrap_or_default()
+}
+
+fn on_battery(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    if minutes >= 60 {
+        format!("{} h {:02} m on battery", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} m on battery")
+    }
+}
 fn band_card(
     status: &StatusSnapshot,
     busy: bool,

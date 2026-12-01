@@ -5,7 +5,7 @@
 //! binary shipped beside it, starts it, and waits for the pipe. Every failure
 //! comes back as text the window can show, never as a guess.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,11 +30,21 @@ pub enum Startup {
 }
 
 pub fn ensure_service() -> Startup {
+    // Before the pipe is consulted: a build that changed the service binary
+    // must reach SCM and the running process, or the window would draw numbers
+    // from the previous build with no sign that it is doing so.
+    if let Err(error) = refresh_image() {
+        return Startup::Failed(error);
+    }
+
     if pipe_answers(Duration::from_millis(700)) {
         return Startup::Ready;
     }
 
-    if let Err(error) = ensure_registered() {
+    // The elevated copy registered the staged image above. A launch that cannot
+    // manage services (the test seam, or an owner who declined the prompt) still
+    // names the missing binary beside the app rather than a bare SCM error.
+    if let Err(error) = ensure_registered_for_this_launch() {
         return Startup::Failed(error);
     }
 
@@ -113,21 +123,7 @@ fn restart_if_stale() -> Result<(), String> {
         return Ok(());
     }
 
-    let _ = sc(&["stop", SERVICE_NAME]);
-    let stopped = Instant::now() + Duration::from_secs(15);
-    while service_running() {
-        if Instant::now() >= stopped {
-            return Err("The service did not stop for this update.".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if let Err(error) = start_service() {
-        return Err(format!("The updated service did not start: {error}"));
-    }
-    if !pipe_answers(PIPE_WAIT) {
-        return Err("The updated service started but did not answer.".to_string());
-    }
-    Ok(())
+    restart_service()
 }
 
 /// The service's process id, from the same query that reports its state.
@@ -220,15 +216,23 @@ fn registered_binary() -> Option<String> {
 /// The service is only useful if it runs *this* build. An install from another
 /// folder keeps working until the folder moves, and then every start fails with
 /// a path error the owner cannot see — so the path is checked every launch.
-fn ensure_registered() -> Result<(), String> {
-    let exe = service_exe()?;
+fn ensure_registered(exe: &Path) -> Result<(), String> {
     let want = format!("\"{}\"", exe.display());
 
     match registered_binary() {
-        None => install_service(),
-        Some(path) if path.eq_ignore_ascii_case(&want) => Ok(()),
+        None => install_service(exe),
+        Some(path) if same_binary(&path, &want) => Ok(()),
         Some(_) => repoint(&want),
     }
+}
+
+/// SCM stores the command line as it was given, and `sc qc` prints it back
+/// without the quotes when the path has no spaces. Compare the paths, not the
+/// punctuation, or a correct registration would be repointed on every launch.
+fn same_binary(stored: &str, want: &str) -> bool {
+    stored
+        .trim_matches('"')
+        .eq_ignore_ascii_case(want.trim_matches('"'))
 }
 
 fn repoint(binary: &str) -> Result<(), String> {
@@ -243,7 +247,9 @@ fn repoint(binary: &str) -> Result<(), String> {
     }
 }
 
-fn service_exe() -> Result<PathBuf, String> {
+/// The service binary that shipped beside the app, wherever the owner unzipped
+/// it, which is often a folder a standard account can write.
+fn shipped_service() -> Result<PathBuf, String> {
     let Some(dir) = service_dir() else {
         return Err("The app cannot find its own folder.".to_string());
     };
@@ -255,11 +261,151 @@ fn service_exe() -> Result<PathBuf, String> {
     }
 }
 
-fn install_service() -> Result<(), String> {
+/// Where the service runs from: Program Files, which Windows grants Users read
+/// and execute and grants Administrators write.
+///
+/// SCM launches this image as LocalSystem. Left beside the app it would sit in
+/// a folder the owner's own account can replace, and a replaced image is SYSTEM
+/// at the next start, or at the next launch of this window, because a newer
+/// file is exactly what the restart-on-stale rule acts on.
+fn staged_service() -> PathBuf {
+    let base = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    base.join("WinBattery").join(SERVICE_EXE)
+}
+
+/// Copy the shipped binary to the target unless it is already there byte for
+/// byte. Returns whether the copy changed.
+///
+/// The copy lands under a temporary name and is moved into place, so SCM never
+/// sees half an image. A service that is running holds its own file against
+/// overwriting but not against renaming, so the previous image is renamed to a
+/// stale name first and swept on the next staging.
+fn stage(target: &Path, source: &Path) -> Result<bool, String> {
+    let same = match (std::fs::read(target), std::fs::read(source)) {
+        (Ok(staged), Ok(shipped)) => staged == shipped,
+        _ => false,
+    };
+    if same {
+        return Ok(false);
+    }
+    let dir = target
+        .parent()
+        .ok_or_else(|| format!("{} has no folder.", target.display()))?;
+    std::fs::create_dir_all(dir).map_err(|error| {
+        format!(
+            "{} could not be created ({error}); the service must run from a folder only administrators can write.",
+            dir.display()
+        )
+    })?;
+
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "winbattery-service.exe".to_string());
+    let temp = dir.join(format!(".{name}.new"));
+    let _ = std::fs::remove_file(&temp);
+    std::fs::copy(source, &temp).map_err(|error| {
+        format!(
+            "{} could not be placed in {} ({error}); the service must run from a folder only administrators can write.",
+            source.display(),
+            dir.display()
+        )
+    })?;
+    // Read the copy back rather than trust the copy call: a truncated image
+    // would start and then fail in ways the window would blame on the pipe.
+    let copied = std::fs::read(&temp)
+        .map_err(|error| format!("{} could not be read back ({error})", temp.display()))?;
+    let shipped = std::fs::metadata(source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if copied.len() as u64 != shipped {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "{} is not the size of the shipped image after copying.",
+            temp.display()
+        ));
+    }
+
+    if target.exists() {
+        let stale = stale_name(dir, &name);
+        std::fs::rename(target, &stale).map_err(|error| {
+            format!(
+                "the running service image {} could not be set aside ({error}).",
+                target.display()
+            )
+        })?;
+    }
+    std::fs::rename(&temp, target).map_err(|error| {
+        format!(
+            "{} could not be moved into place ({error}).",
+            target.display()
+        )
+    })?;
+    sweep_stale(dir, &name);
+    Ok(true)
+}
+
+/// A free stale name in the folder for the image being replaced.
+fn stale_name(dir: &Path, name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|done| done.as_millis())
+        .unwrap_or(0);
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    dir.join(format!("{stem}.stale-{stamp}.exe"))
+}
+
+/// Remove stale images a previous staging left behind. A file the service is
+/// still running cannot be deleted, and that failure is not worth reporting:
+/// the next launch tries again.
+fn sweep_stale(dir: &Path, name: &str) {
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        if file.starts_with(&format!("{stem}.stale-")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The registration step for a launch that could not stage: the image beside
+/// the app, which is the behaviour before staging existed.
+fn ensure_registered_for_this_launch() -> Result<(), String> {
+    if can_manage_services() {
+        return Ok(());
+    }
+    ensure_registered(&shipped_service()?)
+}
+
+/// Put the service image where a standard account cannot replace it, point SCM
+/// at that copy, and restart the service when the image changed.
+///
+/// Only a process that can manage services may do this, which is exactly the
+/// elevated copy of the window. A launch that cannot (the test seam, a declined
+/// prompt) keeps the service it has and never installs from the writable folder.
+fn refresh_image() -> Result<(), String> {
+    if !can_manage_services() {
+        return Ok(());
+    }
+    let source = shipped_service()?;
+    let staged = staged_service();
+    let changed = stage(&staged, &source)?;
+    ensure_registered(&staged)?;
+    if changed && service_running() {
+        restart_service()?;
+    }
+    Ok(())
+}
+
+fn install_service(exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
-    let exe = service_exe()?;
-    let output = Command::new(&exe)
+    let output = Command::new(exe)
         .arg("--install")
         .stdin(Stdio::null())
         .creation_flags(NO_WINDOW)
@@ -274,6 +420,26 @@ fn install_service() -> Result<(), String> {
             sc_text(&output)
         ))
     }
+}
+
+/// Stop the service, start it again, and wait for the pipe. Used when the image
+/// SCM points at changed underneath a running service.
+fn restart_service() -> Result<(), String> {
+    let _ = sc(&["stop", SERVICE_NAME]);
+    let stopped = Instant::now() + Duration::from_secs(15);
+    while service_running() {
+        if Instant::now() >= stopped {
+            return Err("The service did not stop for this update.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if let Err(error) = start_service() {
+        return Err(format!("The updated service did not start: {error}"));
+    }
+    if !pipe_answers(PIPE_WAIT) {
+        return Err("The updated service started but did not answer.".to_string());
+    }
+    Ok(())
 }
 
 fn start_service() -> Result<(), String> {
@@ -353,4 +519,103 @@ pub fn ensure_elevated() -> bool {
     }
     let _ = relaunch_elevated();
     false
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory owned by this test process.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("winbattery-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("readable dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn stage_copies_the_image_and_reports_the_change() {
+        let dir = scratch("stage");
+        let shipped = dir.join("shipped.exe");
+        let staged = dir.join("target").join("winbattery-service.exe");
+        std::fs::write(&shipped, b"first build").expect("shipped image");
+
+        assert_eq!(stage(&staged, &shipped), Ok(true));
+        assert_eq!(
+            std::fs::read(&staged).expect("staged image"),
+            b"first build"
+        );
+        assert_eq!(
+            stage(&staged, &shipped),
+            Ok(false),
+            "an identical image is not copied again"
+        );
+
+        std::fs::write(&shipped, b"second build!").expect("shipped image");
+        assert_eq!(
+            stage(&staged, &shipped),
+            Ok(true),
+            "a new build replaces the copy"
+        );
+        assert_eq!(
+            std::fs::read(&staged).expect("staged image"),
+            b"second build!"
+        );
+        let leftovers = names(staged.parent().expect("parent"));
+        assert!(
+            !leftovers.iter().any(|name| name.ends_with(".new")),
+            "no temporary image is left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_image_from_an_earlier_update_is_swept() {
+        let dir = scratch("sweep");
+        let shipped = dir.join("shipped.exe");
+        let staged = dir.join("winbattery-service.exe");
+        std::fs::write(&shipped, b"new build").expect("shipped image");
+        std::fs::write(&staged, b"old build").expect("staged image");
+        std::fs::write(dir.join("winbattery-service.stale-1.exe"), b"older build")
+            .expect("stale image");
+
+        assert_eq!(stage(&staged, &shipped), Ok(true));
+        let leftovers = names(&dir);
+        assert!(
+            !leftovers
+                .iter()
+                .any(|name| name.starts_with("winbattery-service.stale-")),
+            "the stale image is gone: {leftovers:?}"
+        );
+        assert_eq!(std::fs::read(&staged).expect("staged image"), b"new build");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_staged_service_sits_under_program_files() {
+        let path = staged_service();
+        let text = path.to_string_lossy().replace('\\', "/");
+        let base =
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let base = base.replace('\\', "/");
+        assert!(text.starts_with(&base), "{text} is under {base}");
+        assert!(
+            text.ends_with("/WinBattery/winbattery-service.exe"),
+            "{text} names the service binary"
+        );
+    }
+
+    #[test]
+    fn the_registration_comparison_ignores_quotes_and_case() {
+        assert!(same_binary(r"D:\Apps\svc.exe", "\"D:\\Apps\\svc.exe\""));
+        assert!(same_binary("\"d:\\apps\\SVC.EXE\"", r"d:\apps\svc.exe"));
+        assert!(!same_binary(r"D:\Apps\svc.exe", r"D:\Apps\other.exe"));
+    }
 }

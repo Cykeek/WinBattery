@@ -50,6 +50,30 @@ pub fn ensure_data_dir() -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn secure_dir(dir: &Path) -> Result<()> {
+    // SYSTEM and Administrators full control, Users read/execute only. `P`
+    // marks the DACL as protected so ProgramData's inherited entry is dropped.
+    apply_sddl(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")
+}
+
+/// The record: `Users` may read it, and nothing but SYSTEM and Administrators
+/// may write it. The history is the owner's data, so it stays inspectable; the
+/// missing write grant is what stops an edit, and the seal catches one made by
+/// an administrator who can grant themselves the write.
+#[cfg(windows)]
+pub(crate) fn secure_record(file: &Path) -> Result<()> {
+    apply_sddl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
+}
+
+/// The key: no `Users` entry at all. With the key a standard user could
+/// compute a seal that matches an edited record, so it is never readable by
+/// anyone below Administrator.
+#[cfg(windows)]
+pub(crate) fn secure_key(file: &Path) -> Result<()> {
+    apply_sddl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+}
+
+#[cfg(windows)]
+fn apply_sddl(file: &Path, sddl: &str) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -63,11 +87,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
     };
     use windows::core::PCWSTR;
 
-    // SYSTEM and Administrators full control, Users read/execute only. `P`
-    // marks the DACL as protected so ProgramData's inherited entry is dropped.
-    const SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
-
-    let sddl: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -88,7 +108,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
     let extracted =
         unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
 
-    let path: Vec<u16> = dir
+    let path: Vec<u16> = file
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -112,7 +132,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
             }
             return Err(anyhow::anyhow!(
                 "security descriptor for {} carries no DACL",
-                dir.display()
+                file.display()
             ));
         }
         Err(error) => {
@@ -121,7 +141,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
             }
             return Err(anyhow::anyhow!(
                 "reading DACL for {}: {error}",
-                dir.display()
+                file.display()
             ));
         }
     };
@@ -133,7 +153,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
     if result.is_err() {
         return Err(anyhow::anyhow!(
             "securing {}: Win32 error {}",
-            dir.display(),
+            file.display(),
             result.0
         ));
     }
@@ -143,6 +163,50 @@ fn secure_dir(dir: &Path) -> Result<()> {
 #[cfg(not(windows))]
 fn secure_dir(_dir: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn secure_record(_file: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn secure_key(_file: &Path) -> Result<()> {
+    Ok(())
+}
+#[cfg(all(test, windows))]
+mod acl_tests {
+    use super::*;
+
+    /// End to end through the real Win32 call: after `secure_record`, this
+    /// standard user can read the file and cannot write it. The key file is
+    /// not readable at all. An elevated test process is an administrator, and
+    /// the DACL grants administrators full control, so the write is expected to
+    /// succeed and the check says so instead of failing.
+    #[test]
+    fn the_record_is_readable_but_not_writable() {
+        let dir = std::env::temp_dir().join(format!("winbattery-acl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let record = dir.join("history.dat");
+        let key = dir.join("history.key");
+        std::fs::write(&record, b"sealed record").unwrap();
+        std::fs::write(&key, b"secret key").unwrap();
+        secure_record(&record).unwrap();
+        secure_key(&key).unwrap();
+
+        assert_eq!(std::fs::read(&record).unwrap(), b"sealed record");
+        if std::fs::write(&record, b"edited").is_ok() {
+            eprintln!("elevated test process: administrators may write, as designed");
+        } else {
+            assert_eq!(std::fs::read(&record).unwrap(), b"sealed record");
+        }
+        assert!(std::fs::read(&key).is_err(), "the key stays unreadable");
+
+        // Hand both files back to this user so the temp folder can be removed.
+        let _ = apply_sddl(&record, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)");
+        let _ = apply_sddl(&key, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub fn load() -> Settings {

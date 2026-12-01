@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use tokio::sync::oneshot;
 use winbattery_core::band::{ChargeBand, DEFAULT_DELTA};
 use winbattery_core::charge::{ChargeMode, ChargeState};
+use winbattery_core::charging::ChargeFlow;
 use winbattery_core::charging::{ChargingDetector, ChargingReport, Sample};
 use winbattery_core::classify::charge_features;
 use winbattery_core::conflict::ConflictResolution;
@@ -14,10 +15,12 @@ use winbattery_core::ipc::{
 };
 use winbattery_core::policy::{BiosPolicy, effective_mode};
 use winbattery_core::provider::{Capabilities, ChargeControl};
+use winbattery_core::rate::RateRing;
 use winbattery_core::ticker::Ticker;
 
 use crate::engine::Engine;
 use crate::provider::HpProvider;
+use crate::record::Store;
 use crate::settings::{self, Settings};
 
 /// How often the worker reads the pack, decides, and (when enforcement asks
@@ -85,6 +88,12 @@ pub struct Worker {
     charging: ChargingDetector,
     charging_report: ChargingReport,
     verify: Option<Verify>,
+    /// The measured rate, kept in memory: a line stitched across a service
+    /// restart would be an invention, so the ring starts empty and the card
+    /// says it is collecting.
+    rates: RateRing,
+    /// The daily record and the seal that vouches for it.
+    store: Store,
 }
 
 impl Worker {
@@ -102,7 +111,17 @@ impl Worker {
         let mut engine = Engine::new(band, settings.policy);
         engine.set_features(features);
 
-        Ok(Self {
+        let store = match Store::open_default(now_ms()) {
+            Ok(store) => store,
+            Err(error) => {
+                // A record that cannot open must not stop enforcement: the
+                // limit is the product, the graph is the explanation.
+                crate::log::line(format!("record unavailable: {error:#}"));
+                Store::disabled()
+            }
+        };
+
+        let mut worker = Self {
             provider,
             engine,
             capabilities,
@@ -115,7 +134,11 @@ impl Worker {
             charging,
             charging_report,
             verify: None,
-        })
+            rates: RateRing::new(),
+            store,
+        };
+        worker.observe(now_ms());
+        Ok(worker)
     }
 
     pub fn tick(&mut self, apply: bool) -> Result<()> {
@@ -129,6 +152,7 @@ impl Worker {
         };
         self.set_state(state.clone());
         self.check_verification(&state, now);
+        self.observe(now);
         self.last_error = None;
 
         if now.saturating_sub(self.inventory_at_ms) > 5 * 60 * 1000 {
@@ -281,6 +305,37 @@ impl Worker {
         }
     }
 
+    /// One reading feeds both graphs: the rate ring and the daily record. The
+    /// flow comes from the measured report, not the firmware bit, so a held
+    /// pack whose percent creeps up is not counted as a charge.
+    fn observe(&mut self, now: u64) {
+        let Some((at, percent, percent_known, ac_online)) = self.last_state.as_ref().map(|state| {
+            (
+                state.read_at_ms,
+                state.percent,
+                state.percent_known,
+                state.ac_online,
+            )
+        }) else {
+            return;
+        };
+        let flow = self.charging_report.flow;
+        self.rates.push(at, percent, percent_known);
+        self.store.record(
+            at,
+            percent,
+            percent_known,
+            ac_online,
+            flow == ChargeFlow::Charging,
+            flow == ChargeFlow::Discharging,
+        );
+        self.store.maybe_save(now);
+    }
+
+    pub fn flush(&mut self) {
+        self.store.flush(now_ms());
+    }
+
     pub fn status(&self) -> StatusSnapshot {
         StatusSnapshot {
             protocol_version: PROTOCOL_VERSION,
@@ -295,6 +350,9 @@ impl Worker {
             bios_features: self.engine.features().to_vec(),
             last_error: self.last_error.clone(),
             charging: self.charging_report.clone(),
+            rate: self.rates.series(),
+            history: self.store.published(),
+            record: self.store.status(),
             // The moment the pack was read, not the moment this reply was
             // built: a snapshot that stamps itself with the reply time hides a
             // worker that stopped reading, which is what the owner saw.
@@ -489,7 +547,10 @@ pub fn spawn_worker(
             }
 
             match receiver.recv_timeout(ticker.wait(Instant::now())) {
-                Ok(Command::Shutdown) => break,
+                Ok(Command::Shutdown) => {
+                    worker.flush();
+                    break;
+                }
                 Ok(command) => worker.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
