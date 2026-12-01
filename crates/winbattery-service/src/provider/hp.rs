@@ -42,10 +42,6 @@ const PHASE_CHARGING: u8 = 0x01;
 const PHASE_BATTERY: u8 = 0x02;
 const PHASE_INHIBIT: u8 = 0x04;
 
-/// Last phase byte that was not recognised, so the warning is written once per
-/// value instead of every five second tick.
-static UNKNOWN_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
-
 const MODE_AUTO: u32 = 0x0000;
 const MODE_INHIBIT: u32 = 0x0500;
 
@@ -73,7 +69,7 @@ struct PowerTelemetry {
 
 pub struct HpProvider {
     wmi: WmiConnection,
-    bios_wmi: WmiConnection,
+    bios_wmi: Option<WmiConnection>,
     cimv2: WmiConnection,
     int_instance_path: String,
     cached_inventory: Option<(BiosInventory, u64)>,
@@ -81,19 +77,58 @@ pub struct HpProvider {
 
 impl HpProvider {
     pub fn new() -> Result<Self, ProviderError> {
-        let wmi = WmiConnection::connect(HP_NAMESPACE)
-            .map_err(|e| ProviderError::Unavailable(format!("root\\wmi: {e}")))?;
-        let bios_wmi = WmiConnection::connect(HP_BIOS_NAMESPACE)
-            .map_err(|e| ProviderError::Unavailable(format!("{HP_BIOS_NAMESPACE}: {e}")))?;
         let cimv2 = WmiConnection::connect(CIMV2_NAMESPACE)
             .map_err(|e| ProviderError::Unavailable(format!("{CIMV2_NAMESPACE}: {e}")))?;
+        let systems = cimv2
+            .query("SELECT Manufacturer, Model FROM Win32_ComputerSystem")
+            .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+        let boards = cimv2
+            .query("SELECT Product FROM Win32_BaseBoard")
+            .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+        let bios = cimv2
+            .query("SELECT SMBIOSBIOSVersion FROM Win32_BIOS")
+            .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+        let manufacturer = systems
+            .first()
+            .and_then(|r| r.get_string("Manufacturer").ok())
+            .unwrap_or_default();
+        let model = systems
+            .first()
+            .and_then(|r| r.get_string("Model").ok())
+            .unwrap_or_default();
+        let board = boards
+            .first()
+            .and_then(|r| r.get_string("Product").ok())
+            .unwrap_or_default();
+        let version = bios
+            .first()
+            .and_then(|r| r.get_string("SMBIOSBIOSVersion").ok())
+            .unwrap_or_default();
+        if !profile_matches(&manufacturer, &model, &board, &version) {
+            return Err(ProviderError::Unavailable(format!(
+                "No verified charge-control profile for {manufacturer} {model}, board {board}, BIOS {version}"
+            )));
+        }
+        let wmi = WmiConnection::connect(HP_NAMESPACE)
+            .map_err(|e| ProviderError::Unavailable(format!("root\\wmi: {e}")))?;
+        let bios_wmi = WmiConnection::connect(HP_BIOS_NAMESPACE).ok();
 
-        let int_instance_path = wmi
+        let instances = wmi
             .query("SELECT __PATH FROM hpqBIntM")
-            .ok()
-            .and_then(|rows| rows.first().and_then(|row| row.get_string("__PATH").ok()))
-            .filter(|path| !path.trim().is_empty())
-            .unwrap_or_else(|| "hpqBIntM".to_string());
+            .map_err(|e| ProviderError::Unavailable(format!("hpqBIntM instances: {e}")))?;
+        if instances.len() != 1 {
+            return Err(ProviderError::Unavailable(
+                "HP charge-control instance is missing or ambiguous".into(),
+            ));
+        }
+        let int_instance_path = instances[0]
+            .get_string("__PATH")
+            .map_err(|e| ProviderError::Unavailable(format!("HP instance path: {e}")))?;
+        if int_instance_path.trim().is_empty() {
+            return Err(ProviderError::Unavailable(
+                "HP instance path is empty".into(),
+            ));
+        }
 
         Ok(Self {
             wmi,
@@ -180,26 +215,21 @@ impl HpProvider {
 
     fn parse_mode(reply: &HpReply) -> Result<ChargeMode, ProviderError> {
         Self::check_reply(reply)?;
+        if reply.data.len() != DATA_SIZE as usize {
+            return Err(ProviderError::Protocol(
+                "firmware reply must contain exactly four data bytes".into(),
+            ));
+        }
         let Some(phase) = reply.data.first().copied() else {
             return Err(ProviderError::Protocol("empty firmware reply".to_string()));
         };
         match phase {
             PHASE_IDLE | PHASE_CHARGING | PHASE_BATTERY => Ok(ChargeMode::Auto),
             PHASE_INHIBIT => Ok(ChargeMode::Inhibit),
-            // A byte outside the observed set is not a firmware-control signal.
-            // Report it as Auto so enforcement keeps working instead of failing
-            // every tick closed on a value we merely do not recognise, and warn
-            // once per value rather than on every read.
-            other => {
-                let last = UNKNOWN_PHASE.swap(other, std::sync::atomic::Ordering::Relaxed);
-                if last != other {
-                    crate::log::line(format!(
-                        "unrecognised firmware phase byte 0x{other:02X} (data {:02X?}); treating as auto",
-                        reply.data
-                    ));
-                }
-                Ok(ChargeMode::Auto)
-            }
+            other => Err(ProviderError::Protocol(format!(
+                "unrecognised firmware phase byte 0x{other:02X} (data {:02X?})",
+                reply.data
+            ))),
         }
     }
 
@@ -279,18 +309,28 @@ impl HpProvider {
             }
         }
 
-        let rows = self
-            .bios_wmi
+        let bios_wmi = self.bios_wmi.as_ref().ok_or_else(|| {
+            ProviderError::Inventory(
+                "HP BIOS namespace unavailable; charging control remains independent".into(),
+            )
+        })?;
+        let rows = bios_wmi
             .query("SELECT * FROM HP_BIOSEnumeration")
             .map_err(|e| ProviderError::Inventory(format!("HP_BIOSEnumeration: {e}")))?;
 
+        let edit_block_reason = bios_edit_block_reason(bios_wmi);
         let mut settings = Vec::new();
         let mut seen = BTreeSet::new();
         for row in rows {
             let name = row.get_string("Name").unwrap_or_default();
             let name = name.trim().to_string();
-            if name.is_empty() || !seen.insert(name.clone()) {
+            if name.is_empty() {
                 continue;
+            }
+            if !seen.insert(name.clone()) {
+                return Err(ProviderError::Inventory(
+                    "duplicate BIOS setting names".into(),
+                ));
             }
             let path = row.get_string("Path").unwrap_or_default();
             let mut current = row.get_string("CurrentValue").unwrap_or_default();
@@ -304,18 +344,29 @@ impl HpProvider {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .collect();
-            let read_only = row.get_bool("IsReadOnly").unwrap_or(false);
-            let security_level = row.get_u32("SecurityLevel").unwrap_or(0);
-            let display_in_ui = row.get_bool("DisplayInUI").unwrap_or(true);
+            let read_only = row.get_bool("IsReadOnly").ok();
+            let security_level = row.get_u32("SecurityLevel").ok();
+            let display_in_ui = row.get_bool("DisplayInUI").ok();
+            let physical = row.get_bool("RequiresPhysicalPresence").ok();
+            let prerequisites = row.get_string_array("Prerequisites").ok();
+            let edit_block_reason = setting_edit_block_reason(
+                read_only,
+                security_level,
+                display_in_ui,
+                physical,
+                prerequisites.as_deref(),
+                &current,
+            );
 
             settings.push(BiosSetting {
                 name,
                 path: path.trim().to_string(),
                 current: current.trim().to_string(),
                 possible,
-                read_only,
-                security_level,
-                display_in_ui,
+                read_only: read_only.unwrap_or(true),
+                security_level: security_level.unwrap_or(u32::MAX),
+                display_in_ui: display_in_ui.unwrap_or(false),
+                edit_block_reason,
             });
         }
 
@@ -330,6 +381,7 @@ impl HpProvider {
             bios_version,
             settings,
             captured_at_ms: now,
+            edit_block_reason,
         };
         self.cached_inventory = Some((inventory.clone(), now));
         Ok(inventory)
@@ -371,9 +423,9 @@ impl HpProvider {
             .unwrap_or_default())
     }
 
-    fn bios_runtime(&mut self) -> Option<BiosRuntimeState> {
-        let inventory = self.inventory(false).ok()?;
-        let feature = charge_features(&inventory)
+    fn bios_runtime(&self) -> Option<BiosRuntimeState> {
+        let (inventory, _) = self.cached_inventory.as_ref()?;
+        let feature = charge_features(inventory)
             .into_iter()
             .find(|feature| feature.enabled)?;
         Some(BiosRuntimeState {
@@ -395,15 +447,7 @@ impl ChargeControl for HpProvider {
             .map_err(|e| ProviderError::Unavailable(format!("hpqBIOSInt4: {e}")))?;
 
         let state = self.read()?;
-        let inventory = self.inventory(true)?;
-        let features = charge_features(&inventory);
         let mut quirks = vec!["mode-shifted-write".to_string()];
-        if features
-            .iter()
-            .any(|f| f.name.eq_ignore_ascii_case("adaptive battery extender"))
-        {
-            quirks.push("adaptive-battery-extender".to_string());
-        }
         if state.mode == ChargeMode::Auto {
             quirks.push("initial-auto".to_string());
         }
@@ -439,7 +483,7 @@ impl ChargeControl for HpProvider {
         })
     }
 
-    fn write_mode(&mut self, mode: ChargeMode) -> Result<ChargeMode, ProviderError> {
+    fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError> {
         let payload = match mode {
             ChargeMode::Auto => MODE_AUTO,
             ChargeMode::Inhibit => MODE_INHIBIT,
@@ -447,35 +491,141 @@ impl ChargeControl for HpProvider {
         let reply = self.call(COMMAND_WRITE, payload)?;
         Self::check_reply(&reply).map_err(|e| ProviderError::Write(e.to_string()))?;
 
-        // Return what the firmware actually reports. A mismatch is data for the
-        // conflict tracker; converting it into an error here would hide it and
-        // leave the "two mismatches ⇒ degraded" path permanently unreachable.
-        Ok(self.read()?.mode)
+        Ok(())
     }
 
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
         self.inventory(true)
     }
+
+    fn write_bios_setting(
+        &mut self,
+        id: &str,
+        expected_current: &str,
+        value: &str,
+    ) -> Result<(), ProviderError> {
+        let inventory = self.inventory(true)?;
+        let setting = inventory
+            .resolve_edit(id, expected_current, value)
+            .map_err(ProviderError::Write)?;
+        let name = setting.name.clone();
+        let bios = self
+            .bios_wmi
+            .as_ref()
+            .ok_or_else(|| ProviderError::Unavailable("BIOS interface unavailable".into()))?;
+        let interface = bios
+            .get_object("HP_BIOSSettingInterface")
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        let (signature, _) = interface
+            .get_method("SetBIOSSetting")
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        let parameters = signature
+            .spawn_instance()
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        parameters
+            .put_string("Name", &name)
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        parameters
+            .put_string("Value", value)
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        let rows = bios
+            .query("SELECT __PATH FROM HP_BIOSSettingInterface")
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        if rows.len() != 1 {
+            return Err(ProviderError::Write(
+                "BIOS interface instance is missing or ambiguous".into(),
+            ));
+        }
+        let path = rows[0]
+            .get_string("__PATH")
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        let result = bios
+            .exec_method(&path, "SetBIOSSetting", &parameters)
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        self.cached_inventory = None;
+        let code = result
+            .get_u32("Return")
+            .map_err(|e| ProviderError::Write(e.to_string()))?;
+        if code != 0 {
+            return Err(ProviderError::Write(format!(
+                "SetBIOSSetting returned {code}; no retry performed"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn profile_matches(manufacturer: &str, model: &str, board: &str, bios: &str) -> bool {
+    manufacturer.trim().eq_ignore_ascii_case("HP")
+        && model.trim().eq_ignore_ascii_case("HP Laptop 15-fc0xxx")
+        && board.trim().eq_ignore_ascii_case("8B2F")
+        && bios.trim().eq_ignore_ascii_case("F.25")
+}
+
+fn bios_edit_block_reason(bios: &WmiConnection) -> Option<String> {
+    let check = || -> Result<(), String> {
+        let class = bios
+            .get_object("HP_BIOSSettingInterface")
+            .map_err(|e| e.to_string())?;
+        class
+            .get_method("SetBIOSSetting")
+            .map_err(|e| e.to_string())?;
+        let passwords = bios
+            .query("SELECT Name, IsSet FROM HP_BIOSPassword")
+            .map_err(|e| e.to_string())?;
+        let states = passwords
+            .iter()
+            .map(|password| password.get_bool("IsSet").ok())
+            .collect::<Vec<_>>();
+        if let Some(reason) = authentication_block_reason(&states) {
+            return Err(reason);
+        }
+        Ok(())
+    };
+    check().err()
+}
+
+fn authentication_block_reason(states: &[Option<bool>]) -> Option<String> {
+    if states.is_empty() || states.iter().any(|state| *state != Some(false)) {
+        Some("BIOS authentication is required or unknown; passwordless edits disabled".into())
+    } else {
+        None
+    }
+}
+
+fn setting_edit_block_reason(
+    read_only: Option<bool>,
+    security: Option<u32>,
+    visible: Option<bool>,
+    physical: Option<bool>,
+    prerequisites: Option<&[String]>,
+    current: &str,
+) -> Option<String> {
+    if read_only != Some(false) || visible != Some(true) || security != Some(0) {
+        Some("Setting is read-only, hidden, or protection metadata is unknown".into())
+    } else if physical != Some(false) {
+        Some("Physical-presence requirement is enabled or unknown".into())
+    } else if prerequisites.is_none_or(|values| values.iter().any(|value| !value.trim().is_empty()))
+    {
+        Some("Prerequisites are present or unreadable".into())
+    } else if current.trim().is_empty() {
+        Some("Current value is unreadable".into())
+    } else {
+        None
+    }
 }
 
 fn selected_value(value: &str) -> String {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    trimmed
+    let mut selected = trimmed
         .split(',')
         .map(str::trim)
-        .find(|part| part.starts_with('*'))
-        .map(|part| part.trim_start_matches('*').trim().to_string())
-        .unwrap_or_else(|| {
-            trimmed
-                .split(',')
-                .next()
-                .unwrap_or(trimmed)
-                .trim()
-                .to_string()
-        })
+        .filter_map(|part| part.strip_prefix('*'));
+    match (selected.next(), selected.next()) {
+        (Some(value), None) => value.trim().to_string(),
+        (None, None) if !trimmed.contains(',') => trimmed.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -513,10 +663,161 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_phase_still_permits_charging() {
-        assert_eq!(
-            HpProvider::parse_mode(&reply(0x7F)).unwrap(),
-            ChargeMode::Auto
+    fn an_unknown_phase_is_not_reported_as_auto() {
+        assert!(matches!(
+            HpProvider::parse_mode(&reply(0x7F)),
+            Err(ProviderError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn profile_requires_all_verified_hardware_fields() {
+        assert!(profile_matches("HP", "HP Laptop 15-fc0xxx", "8B2F", "F.25"));
+        for (manufacturer, model, board, bios) in [
+            ("Other", "HP Laptop 15-fc0xxx", "8B2F", "F.25"),
+            ("HP", "Other", "8B2F", "F.25"),
+            ("HP", "HP Laptop 15-fc0xxx", "other", "F.25"),
+            ("HP", "HP Laptop 15-fc0xxx", "8B2F", "F.26"),
+        ] {
+            assert!(!profile_matches(manufacturer, model, board, bios));
+        }
+    }
+
+    #[test]
+    fn truncated_or_oversized_phase_reply_is_rejected() {
+        for len in [0, 1, 3, 5] {
+            let mut reply = reply(0);
+            reply.data.resize(len, 0);
+            assert!(HpProvider::parse_mode(&reply).is_err());
+        }
+    }
+
+    #[test]
+    fn unmarked_multiple_values_are_not_a_measured_current_value() {
+        assert_eq!(selected_value("Enable,Disable"), "");
+        assert_eq!(selected_value("Enable,*Disable"), "Disable");
+        assert_eq!(selected_value("Enable"), "Enable");
+        assert_eq!(selected_value("*Enable,*Disable"), "");
+    }
+
+    #[test]
+    fn only_explicit_safe_bios_metadata_permits_edits() {
+        assert!(
+            setting_edit_block_reason(
+                Some(false),
+                Some(0),
+                Some(true),
+                Some(false),
+                Some(&[]),
+                "Enable"
+            )
+            .is_none()
         );
+        for (read_only, security, visible, physical, prerequisites, current) in [
+            (
+                None,
+                Some(0),
+                Some(true),
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                None,
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(true),
+                None,
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(true),
+                Some(true),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(true),
+                Some(false),
+                None,
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(true),
+                Some(false),
+                Some(vec!["requirement".into()]),
+                "Enable",
+            ),
+            (
+                Some(true),
+                Some(0),
+                Some(true),
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(1),
+                Some(true),
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(false),
+                Some(false),
+                Some(vec![]),
+                "Enable",
+            ),
+            (
+                Some(false),
+                Some(0),
+                Some(true),
+                Some(false),
+                Some(vec![]),
+                " ",
+            ),
+        ] {
+            assert!(
+                setting_edit_block_reason(
+                    read_only,
+                    security,
+                    visible,
+                    physical,
+                    prerequisites.as_deref(),
+                    current
+                )
+                .is_some()
+            );
+        }
+        assert!(authentication_block_reason(&[Some(false)]).is_none());
+        assert!(authentication_block_reason(&[]).is_some());
+        assert!(authentication_block_reason(&[None]).is_some());
+        assert!(authentication_block_reason(&[Some(false), Some(true)]).is_some());
     }
 }

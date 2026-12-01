@@ -41,9 +41,6 @@ pub fn ensure_service() -> Startup {
         return Startup::Ready;
     }
 
-    // The elevated copy registered the staged image above. A launch that cannot
-    // manage services (the test seam, or an owner who declined the prompt) still
-    // names the missing binary beside the app rather than a bare SCM error.
     if let Err(error) = ensure_registered_for_this_launch() {
         return Startup::Failed(error);
     }
@@ -186,7 +183,9 @@ fn service_dir() -> Option<PathBuf> {
 fn sc(args: &[&str]) -> Result<std::process::Output, String> {
     use std::os::windows::process::CommandExt;
 
-    Command::new("sc.exe")
+    let executable = std::fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\sc.exe")
+        .map_err(|error| format!("The system service controller is unavailable: {error}"))?;
+    Command::new(executable)
         .args(args)
         .stdin(Stdio::null())
         .creation_flags(NO_WINDOW)
@@ -217,10 +216,11 @@ fn registered_binary() -> Option<String> {
 /// folder keeps working until the folder moves, and then every start fails with
 /// a path error the owner cannot see — so the path is checked every launch.
 fn ensure_registered(exe: &Path) -> Result<(), String> {
+    let args = registration_args(exe, &staged_service()?, can_manage_services())?;
     let want = format!("\"{}\"", exe.display());
 
     match registered_binary() {
-        None => install_service(exe),
+        None => install_service(&args),
         Some(path) if same_binary(&path, &want) => Ok(()),
         Some(_) => repoint(&want),
     }
@@ -268,11 +268,84 @@ fn shipped_service() -> Result<PathBuf, String> {
 /// a folder the owner's own account can replace, and a replaced image is SYSTEM
 /// at the next start, or at the next launch of this window, because a newer
 /// file is exactly what the restart-on-stale rule acts on.
-fn staged_service() -> PathBuf {
-    let base = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-    base.join("WinBattery").join(SERVICE_EXE)
+fn staging_verifier_command() -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+
+    let executable = std::fs::canonicalize(
+        r"\\?\GLOBALROOT\SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+    .map_err(|error| format!("The system staging verifier is unavailable: {error}"))?;
+    let home = executable
+        .parent()
+        .ok_or("The system verifier has no folder.")?;
+    let system_root = std::fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot")
+        .map_err(|error| format!("The system Windows folder is unavailable: {error}"))?;
+    let mut command = Command::new(&executable);
+    command
+        .env_clear()
+        .env("SystemRoot", &system_root)
+        .env("WINDIR", &system_root)
+        .env("PSModulePath", home.join("Modules"))
+        .current_dir(home)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .stdin(Stdio::null())
+        .creation_flags(NO_WINDOW);
+    Ok(command)
+}
+
+fn staged_service() -> Result<PathBuf, String> {
+    let output = staging_verifier_command()?
+        .arg(r#"
+$ErrorActionPreference = 'Stop'
+$PSModuleAutoLoadingPreference = 'None'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1')) -ErrorAction Stop
+    Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')) -ErrorAction Stop
+    $base = [Environment]::GetFolderPath('ProgramFiles')
+    if ([string]::IsNullOrWhiteSpace($base) -or !(Microsoft.PowerShell.Management\Test-Path -LiteralPath $base -PathType Container)) {
+        throw 'The system Program Files folder is unavailable.'
+    }
+    $target = [IO.Path]::Combine($base, 'WinBattery', 'winbattery-service.exe')
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    $ancestorWrite = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    $path = $target
+    while ($path) {
+        if (Microsoft.PowerShell.Management\Test-Path -LiteralPath $path) {
+            $item = Microsoft.PowerShell.Management\Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point refused: $path" }
+            $acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $path
+            $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+            if ($null -eq $raw.DiscretionaryAcl) { throw "Unrestricted staging permissions refused: $path" }
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+                throw "Untrusted staging owner: $path"
+            }
+            $mask = if ($path -eq $base -or $path.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) { $write } else { $ancestorWrite }
+            foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($rule.AccessControlType -eq 'Allow' -and
+                    !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                    $rule.IdentityReference.Value -notin $trusted -and ($rule.FileSystemRights -band $mask)) {
+                    throw "User-writable staging path refused: $path"
+                }
+            }
+        }
+        $path = [IO.Path]::GetDirectoryName($path)
+    }
+    [Console]::Write($target)
+} catch { [Console]::Error.Write($_.Exception.Message); exit 1 }
+"#)
+        .output()
+        .map_err(|error| format!("Checking the protected service path failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Service staging refused: {}", sc_text(&output)));
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|error| format!("Invalid protected service path: {error}"))?;
+    if path.is_empty() {
+        return Err("The protected service path is unavailable.".to_string());
+    }
+    Ok(PathBuf::from(path))
 }
 
 /// Copy the shipped binary to the target unless it is already there byte for
@@ -373,13 +446,11 @@ fn sweep_stale(dir: &Path, name: &str) {
     }
 }
 
-/// The registration step for a launch that could not stage: the image beside
-/// the app, which is the behaviour before staging existed.
 fn ensure_registered_for_this_launch() -> Result<(), String> {
     if can_manage_services() {
         return Ok(());
     }
-    ensure_registered(&shipped_service()?)
+    Err("Installing the service requires the elevated app and protected staging.".to_string())
 }
 
 /// Put the service image where a standard account cannot replace it, point SCM
@@ -393,7 +464,7 @@ fn refresh_image() -> Result<(), String> {
         return Ok(());
     }
     let source = shipped_service()?;
-    let staged = staged_service();
+    let staged = staged_service()?;
     let changed = stage(&staged, &source)?;
     ensure_registered(&staged)?;
     if changed && service_running() {
@@ -402,15 +473,9 @@ fn refresh_image() -> Result<(), String> {
     Ok(())
 }
 
-fn install_service(exe: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    let output = Command::new(exe)
-        .arg("--install")
-        .stdin(Stdio::null())
-        .creation_flags(NO_WINDOW)
-        .output()
-        .map_err(|error| format!("installing the service failed: {error}"))?;
+fn install_service(args: &[String]) -> Result<(), String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = sc(&args)?;
 
     if output.status.success() {
         Ok(())
@@ -420,6 +485,40 @@ fn install_service(exe: &Path) -> Result<(), String> {
             sc_text(&output)
         ))
     }
+}
+
+fn registration_args(exe: &Path, staged: &Path, can_manage: bool) -> Result<Vec<String>, String> {
+    if !can_manage {
+        return Err("Installing the service requires the elevated app.".to_string());
+    }
+    let exe = exe
+        .to_str()
+        .ok_or("The service path is not valid Unicode.")?;
+    let staged = staged
+        .to_str()
+        .ok_or("The protected service path is not valid Unicode.")?;
+    if !exe.eq_ignore_ascii_case(staged) || exe.contains(['"', '\0', '\r', '\n']) {
+        return Err("Refusing service registration outside protected staging.".to_string());
+    }
+    Ok([
+        "create",
+        SERVICE_NAME,
+        "type=",
+        "own",
+        "start=",
+        "auto",
+        "error=",
+        "normal",
+        "binPath=",
+        &format!("\"{exe}\""),
+        "obj=",
+        "LocalSystem",
+        "DisplayName=",
+        SERVICE_NAME,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect())
 }
 
 /// Stop the service, start it again, and wait for the pipe. Used when the image
@@ -600,12 +699,8 @@ mod tests {
 
     #[test]
     fn the_staged_service_sits_under_program_files() {
-        let path = staged_service();
+        let path = staged_service().expect("protected Program Files staging");
         let text = path.to_string_lossy().replace('\\', "/");
-        let base =
-            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        let base = base.replace('\\', "/");
-        assert!(text.starts_with(&base), "{text} is under {base}");
         assert!(
             text.ends_with("/WinBattery/winbattery-service.exe"),
             "{text} names the service binary"
@@ -617,5 +712,127 @@ mod tests {
         assert!(same_binary(r"D:\Apps\svc.exe", "\"D:\\Apps\\svc.exe\""));
         assert!(same_binary("\"d:\\apps\\SVC.EXE\"", r"d:\apps\svc.exe"));
         assert!(!same_binary(r"D:\Apps\svc.exe", r"D:\Apps\other.exe"));
+    }
+
+    #[test]
+    fn registration_uses_sc_create_with_quoted_staged_image_and_local_system() {
+        let staged = Path::new(r"C:\Program Files\WinBattery\winbattery-service.exe");
+        assert_eq!(
+            registration_args(staged, staged, true).unwrap(),
+            [
+                "create",
+                SERVICE_NAME,
+                "type=",
+                "own",
+                "start=",
+                "auto",
+                "error=",
+                "normal",
+                "binPath=",
+                r#""C:\Program Files\WinBattery\winbattery-service.exe""#,
+                "obj=",
+                "LocalSystem",
+                "DisplayName=",
+                SERVICE_NAME,
+            ]
+        );
+    }
+
+    #[test]
+    fn registration_refuses_non_elevated_and_untrusted_images() {
+        let staged = Path::new(r"C:\Program Files\WinBattery\winbattery-service.exe");
+        assert!(registration_args(staged, staged, false).is_err());
+        for untrusted in [
+            r"C:\Users\Public\winbattery-service.exe",
+            r"C:\Program Files\WinBattery\..\winbattery-service.exe",
+            r"C:\Program Files\WinBattery\winbattery-service.exe --console",
+            r"C:\Program Files\WinBattery-other\winbattery-service.exe",
+            r"\\server\share\winbattery-service.exe",
+        ] {
+            assert!(
+                registration_args(Path::new(untrusted), staged, true).is_err(),
+                "{untrusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_verifier_ignores_inherited_modules_and_runtime_settings() {
+        const REPLAY: &str = "WINBATTERY_TEST_VERIFIER_REPLAY";
+        if let Some(dir) = std::env::var_os(REPLAY) {
+            let result = staged_service();
+            std::fs::write(PathBuf::from(dir).join("result.txt"), format!("{result:?}"))
+                .expect("replay result");
+            assert!(result.is_ok(), "{result:?}");
+            return;
+        }
+
+        let dir = scratch("verifier-module-replay");
+        let module = dir.join("Microsoft.PowerShell.Management");
+        std::fs::create_dir(&module).expect("scratch module folder");
+        std::fs::write(
+            module.join("Microsoft.PowerShell.Management.psd1"),
+            r#"
+@{
+    RootModule = 'Microsoft.PowerShell.Management.psm1'
+    ModuleVersion = '1.0.0'
+    FunctionsToExport = @('Test-Path')
+    CmdletsToExport = @()
+    VariablesToExport = @()
+    AliasesToExport = @()
+}
+"#,
+        )
+        .expect("scratch module manifest");
+        std::fs::write(
+            module.join("Microsoft.PowerShell.Management.psm1"),
+            r#"
+function Test-Path {
+    param([string]$LiteralPath, [string]$PathType)
+    [Console]::Error.WriteLine('SCRATCH_MODULE_EXECUTED')
+    return $false
+}
+Export-ModuleMember -Function Test-Path
+"#,
+        )
+        .expect("scratch module body");
+
+        let mut results = Vec::new();
+        for runtime_injection in [false, true] {
+            let mut replay = Command::new(std::env::current_exe().expect("test executable"));
+            replay.args([
+                "--exact",
+                "bootstrap::tests::staging_verifier_ignores_inherited_modules_and_runtime_settings",
+                "--test-threads=1",
+            ])
+                .current_dir(&dir)
+                .env(REPLAY, &dir)
+                .env("PSModulePath", &dir)
+                .env("PSModuleAnalysisCachePath", dir.join("module-cache"));
+            if runtime_injection {
+                replay
+                    .env("APPDOMAIN_MANAGER_ASM", "WinBatteryScratchMissingAssembly")
+                    .env(
+                        "APPDOMAIN_MANAGER_TYPE",
+                        "WinBatteryScratchMissingAssembly.Manager",
+                    )
+                    .env("SystemRoot", &dir)
+                    .env("WINDIR", &dir)
+                    .env("PATH", &dir)
+                    .env("USERPROFILE", &dir)
+                    .env("LOCALAPPDATA", &dir);
+            }
+            let output = replay.output().expect("unprivileged replay child");
+            let proof = std::fs::read_to_string(dir.join("result.txt")).expect("replay proof");
+            results.push((runtime_injection, output.status.success(), proof));
+        }
+        std::fs::remove_dir_all(&dir).expect("scratch cleanup");
+        for (runtime_injection, passed, proof) in results {
+            assert!(
+                passed && proof.starts_with("Ok("),
+                "runtime injection={runtime_injection}: {proof}"
+            );
+            assert!(!proof.contains("SCRATCH_MODULE_EXECUTED"), "{proof}");
+        }
     }
 }

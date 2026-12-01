@@ -11,7 +11,8 @@ use winbattery_core::classify::charge_features;
 use winbattery_core::conflict::ConflictResolution;
 use winbattery_core::diagnostics::{DiagnosticsExport, redacted_bundle};
 use winbattery_core::ipc::{
-    ConflictEventRecord, DiagnosticsSnapshot, PROTOCOL_VERSION, Response, StatusSnapshot,
+    ConflictEventRecord, DiagnosticsSnapshot, MutationOutcome, MutationStep, PROTOCOL_VERSION,
+    Response, StatusSnapshot,
 };
 use winbattery_core::policy::{BiosPolicy, effective_mode};
 use winbattery_core::provider::{Capabilities, ChargeControl};
@@ -19,7 +20,7 @@ use winbattery_core::rate::RateRing;
 use winbattery_core::ticker::Ticker;
 
 use crate::engine::Engine;
-use crate::provider::HpProvider;
+use crate::provider::Provider;
 use crate::record::Store;
 use crate::settings::{self, Settings};
 
@@ -46,6 +47,15 @@ pub enum Command {
     RestoreAuto {
         reply: oneshot::Sender<Response>,
     },
+    ApplyOnce {
+        reply: oneshot::Sender<Response>,
+    },
+    SetBiosSetting {
+        id: String,
+        expected_current: String,
+        value: String,
+        reply: oneshot::Sender<Response>,
+    },
     Export {
         reply: oneshot::Sender<Response>,
     },
@@ -58,6 +68,14 @@ const WRITE_VERIFY_MS: u64 = 30_000;
 
 struct Verify {
     until_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteAuthorization {
+    Enforcement,
+    LimitRaise { previous_stop: u8 },
+    FailOpen,
+    Restore,
 }
 
 fn sample_of(state: &ChargeState) -> Sample {
@@ -75,8 +93,8 @@ fn sample_of(state: &ChargeState) -> Sample {
     }
 }
 
-pub struct Worker {
-    provider: HpProvider,
+pub struct Worker<P = Provider> {
+    provider: P,
     engine: Engine,
     capabilities: Capabilities,
     inventory: Option<winbattery_core::bios::BiosInventory>,
@@ -85,6 +103,13 @@ pub struct Worker {
     last_error: Option<String>,
     events: Vec<ConflictEventRecord>,
     settings: Settings,
+    save_settings: fn(&Settings) -> std::io::Result<()>,
+    fail_open_attempted: bool,
+    restore_authorized: bool,
+    inventory_error: Option<String>,
+    provider_error: Option<String>,
+    write_uncertain: Option<String>,
+    mutation: MutationOutcome,
     charging: ChargingDetector,
     charging_report: ChargingReport,
     verify: Option<Verify>,
@@ -98,39 +123,77 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(settings: Settings) -> Result<Self> {
-        let mut provider = HpProvider::new().context("opening HP firmware provider")?;
-        let capabilities = provider.probe().context("probing firmware")?;
-        let state = provider.read().context("reading firmware state")?;
-        let mut charging = ChargingDetector::new();
-        let charging_report = charging.sample(&sample_of(&state));
-        let inventory = provider
-            .read_inventory()
-            .context("reading BIOS inventory")?;
-        let features = charge_features(&inventory);
-        let band = ChargeBand::new(settings.stop, DEFAULT_DELTA)?;
-        let mut engine = Engine::new(band, settings.policy);
-        engine.set_features(features);
-
+        let provider = Provider::detect();
         let store = match Store::open_default(now_ms()) {
             Ok(store) => store,
             Err(error) => {
-                // A record that cannot open must not stop enforcement: the
-                // limit is the product, the graph is the explanation.
                 crate::log::line(format!("record unavailable: {error:#}"));
                 Store::disabled()
             }
         };
+        Self::initialize(provider, settings, settings::save, store)
+    }
+}
+
+impl<P: ChargeControl> Worker<P> {
+    fn initialize(
+        mut provider: P,
+        settings: Settings,
+        save_settings: fn(&Settings) -> std::io::Result<()>,
+        store: Store,
+    ) -> Result<Self> {
+        let (capabilities, provider_error) = match provider.probe() {
+            Ok(capabilities) => {
+                let error = (!capabilities.supports_auto || !capabilities.supports_inhibit)
+                    .then(|| capabilities.quirks.join("; "));
+                (capabilities, error)
+            }
+            Err(error) => (
+                Capabilities {
+                    provider: "unsupported".into(),
+                    supports_inhibit: false,
+                    supports_auto: false,
+                    requires_ac: false,
+                    quirks: vec![error.to_string()],
+                },
+                Some(error.to_string()),
+            ),
+        };
+        let (state, last_error) = match provider.read() {
+            Ok(state) => (Some(state), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let mut charging = ChargingDetector::new();
+        let charging_report = state
+            .as_ref()
+            .map(|state| charging.sample(&sample_of(state)))
+            .unwrap_or_default();
+        let (inventory, inventory_error) = match provider.read_inventory() {
+            Ok(inventory) => (Some(inventory), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let features = inventory.as_ref().map(charge_features).unwrap_or_default();
+        let band = ChargeBand::new(settings.stop, DEFAULT_DELTA)?;
+        let mut engine = Engine::new(band, settings.policy);
+        engine.set_features(features);
 
         let mut worker = Self {
             provider,
             engine,
             capabilities,
-            inventory: Some(inventory),
+            inventory,
             inventory_at_ms: now_ms(),
-            last_state: Some(state),
-            last_error: None,
+            last_state: state,
+            last_error,
             events: Vec::new(),
             settings,
+            save_settings,
+            fail_open_attempted: false,
+            restore_authorized: false,
+            inventory_error,
+            provider_error,
+            write_uncertain: None,
+            mutation: empty_mutation(),
             charging,
             charging_report,
             verify: None,
@@ -162,9 +225,13 @@ impl Worker {
                     self.engine.set_features(features);
                     self.inventory = Some(inventory);
                     self.inventory_at_ms = now;
+                    self.inventory_error = None;
                 }
                 Err(error) => {
-                    self.last_error = Some(error.to_string());
+                    self.inventory_error = Some(error.to_string());
+                    self.inventory = None;
+                    self.engine.set_features(Vec::new());
+                    self.inventory_at_ms = now;
                 }
             }
         }
@@ -173,13 +240,16 @@ impl Worker {
         if let Some(transition) = decision.transition {
             self.record_event("conflict", format!("{transition:?}"));
         }
-        if decision.fail_open {
-            self.record_event("fail_open", "conflict tracker is degraded".to_string());
-            if state.mode != ChargeMode::Auto {
-                let _ = self.provider.write_mode(ChargeMode::Auto);
-                if let Ok(observed) = self.provider.read() {
-                    self.set_state(observed);
-                }
+        if decision.fail_open
+            && apply
+            && self.engine.policy() != BiosPolicy::MonitorOnly
+            && !self.fail_open_attempted
+        {
+            self.record_event("fail_open", "conflict tracker entered degraded".to_string());
+            if state.mode == ChargeMode::Auto {
+                self.fail_open_attempted = true;
+            } else {
+                self.write_firmware(ChargeMode::Auto, WriteAuthorization::FailOpen)?;
             }
         }
 
@@ -195,59 +265,7 @@ impl Worker {
             return Ok(());
         }
 
-        let observed = match self.provider.write_mode(mode) {
-            Ok(observed) => observed,
-            Err(error) => {
-                self.record_event("write_error", error.to_string());
-                crate::log::line(format!("write_error {}: {error:#}", mode.as_str()));
-                self.last_error = Some(error.to_string());
-                return Err(error.into());
-            }
-        };
-
-        if observed != mode {
-            self.record_event(
-                "write_mismatch",
-                format!(
-                    "asked {}, firmware reports {}",
-                    mode.as_str(),
-                    observed.as_str()
-                ),
-            );
-            crate::log::line(format!(
-                "write_mismatch asked {}, firmware reports {}",
-                mode.as_str(),
-                observed.as_str()
-            ));
-        }
-        if let Some(transition) = self.engine.record_write(mode, observed, now) {
-            self.record_event("conflict", format!("{transition:?}"));
-        }
-        if self.engine.is_degraded() {
-            let _ = self.provider.write_mode(ChargeMode::Auto);
-            self.record_event(
-                "fail_open",
-                "wrote auto after firmware conflict".to_string(),
-            );
-            if let Ok(state) = self.provider.read() {
-                self.set_state(state);
-            }
-        } else if observed == mode {
-            self.record_event(
-                "write_ok",
-                format!("{} at {}%", mode.as_str(), state.percent),
-            );
-            // The audit line the owner asks for: what was asked, what the
-            // firmware read back, and at which charge level.
-            crate::log::line(format!("write_ok {} at {}%", mode.as_str(), state.percent));
-        }
-
-        // A slope measured before the write cannot be used to judge what the
-        // firmware does after it.
-        self.charging.reset_trend();
-        if let Ok(fresh) = self.provider.read() {
-            self.set_state(fresh);
-        }
+        let observed = self.write_firmware(mode, WriteAuthorization::Enforcement)?;
         if mode == ChargeMode::Inhibit && observed == mode {
             self.verify = Some(Verify {
                 until_ms: now + WRITE_VERIFY_MS,
@@ -255,6 +273,160 @@ impl Worker {
         }
 
         Ok(())
+    }
+
+    fn write_firmware(
+        &mut self,
+        mode: ChargeMode,
+        authorization: WriteAuthorization,
+    ) -> Result<ChargeMode> {
+        if let Some(reason) = &self.write_uncertain {
+            anyhow::bail!("firmware writes blocked until explicit retry: {reason}");
+        }
+        match authorization {
+            WriteAuthorization::Enforcement | WriteAuthorization::LimitRaise { .. } => {
+                if self.engine.policy() == BiosPolicy::MonitorOnly || self.engine.is_degraded() {
+                    anyhow::bail!("firmware writes are blocked by policy or degraded state");
+                }
+            }
+            WriteAuthorization::FailOpen => {
+                if self.engine.policy() == BiosPolicy::MonitorOnly
+                    || !self.engine.is_degraded()
+                    || mode != ChargeMode::Auto
+                    || self.fail_open_attempted
+                {
+                    anyhow::bail!("fail-open write is not authorized");
+                }
+                self.fail_open_attempted = true;
+            }
+            WriteAuthorization::Restore => {
+                if self.engine.policy() != BiosPolicy::MonitorOnly
+                    || self.engine.is_degraded()
+                    || !self.restore_authorized
+                    || mode != ChargeMode::Auto
+                {
+                    anyhow::bail!("restore write is not authorized");
+                }
+                self.restore_authorized = false;
+            }
+        }
+        let supported = match mode {
+            ChargeMode::Auto => self.capabilities.supports_auto,
+            ChargeMode::Inhibit => self.capabilities.supports_inhibit,
+        };
+        if !supported {
+            anyhow::bail!("provider does not support {}", mode.as_str());
+        }
+        let fresh = self
+            .provider
+            .read()
+            .context("reading current state before firmware write")?;
+        if self.capabilities.requires_ac && !fresh.ac_online {
+            anyhow::bail!("provider requires AC power for firmware writes");
+        }
+        let authorized = match authorization {
+            WriteAuthorization::Enforcement => matches!(
+                (self.engine.band().decide(&fresh), mode),
+                (
+                    winbattery_core::band::BandDecision::Inhibit,
+                    ChargeMode::Inhibit
+                ) | (
+                    winbattery_core::band::BandDecision::Resume,
+                    ChargeMode::Auto
+                )
+            ),
+            WriteAuthorization::LimitRaise { previous_stop } => {
+                mode == ChargeMode::Auto
+                    && self.engine.band().release_on_raise(previous_stop, &fresh)
+            }
+            WriteAuthorization::FailOpen | WriteAuthorization::Restore => true,
+        };
+        if !authorized {
+            self.set_state(fresh);
+            anyhow::bail!("fresh telemetry no longer authorizes the firmware change");
+        }
+        self.set_state(fresh);
+
+        let before = self
+            .last_state
+            .as_ref()
+            .map(|state| state.percent)
+            .unwrap_or(0);
+        self.mutation.firmware = MutationStep::Unknown;
+        self.mutation.read_back = MutationStep::NotAttempted;
+        let write_result = self.provider.write_mode(mode);
+        let observed = match write_result {
+            Ok(_) => {
+                self.mutation.firmware = MutationStep::Succeeded;
+                match self.provider.read() {
+                    Ok(state) => {
+                        let observed = state.mode;
+                        self.mutation.read_back = MutationStep::Succeeded;
+                        self.set_state(state);
+                        observed
+                    }
+                    Err(error) => {
+                        self.write_uncertain = Some(format!(
+                            "{} accepted; read-back unavailable: {error}",
+                            mode.as_str()
+                        ));
+                        self.last_error = Some(error.to_string());
+                        self.mutation.read_back = MutationStep::Unknown;
+                        self.record_event("read_back_error", error.to_string());
+                        crate::log::line(format!(
+                            "read_back_error after {}: {error}",
+                            mode.as_str()
+                        ));
+                        return Err(error.into());
+                    }
+                }
+            }
+            Err(error) => {
+                self.write_uncertain = Some(format!("{} outcome unknown: {error}", mode.as_str()));
+                self.last_error = Some(error.to_string());
+                self.record_event("write_error", error.to_string());
+                crate::log::line(format!("write_error {}: {error:#}", mode.as_str()));
+                return Err(error.into());
+            }
+        };
+
+        if let Some(transition) = self.engine.record_write(mode, observed, now_ms()) {
+            self.record_event("conflict", format!("{transition:?}"));
+        }
+        if observed != mode {
+            let detail = format!(
+                "asked {}, firmware reports {}",
+                mode.as_str(),
+                observed.as_str()
+            );
+            self.last_error = Some(detail.clone());
+            self.mutation.read_back = MutationStep::Failed;
+            self.record_event("write_mismatch", detail.clone());
+            crate::log::line(format!("write_mismatch {detail}"));
+            self.charging.reset_trend();
+            anyhow::bail!("firmware read-back mismatch: {detail}");
+        }
+
+        self.record_event(
+            if authorization == WriteAuthorization::FailOpen {
+                "fail_open_ok"
+            } else {
+                "write_ok"
+            },
+            format!("{} at {}%", mode.as_str(), before),
+        );
+        crate::log::line(format!(
+            "{} {} at {}%",
+            if authorization == WriteAuthorization::FailOpen {
+                "fail_open_ok"
+            } else {
+                "write_ok"
+            },
+            mode.as_str(),
+            before
+        ));
+        self.charging.reset_trend();
+        Ok(observed)
     }
 
     /// The one place a reading replaces the last one. Every reading is also a
@@ -337,18 +509,36 @@ impl Worker {
     }
 
     pub fn status(&self) -> StatusSnapshot {
-        StatusSnapshot {
+        let mut status = StatusSnapshot {
             protocol_version: PROTOCOL_VERSION,
             service_version: env!("CARGO_PKG_VERSION").to_string(),
-            provider: Some(self.capabilities.provider.clone()),
+            provider: (self.capabilities.supports_auto && self.capabilities.supports_inhibit)
+                .then(|| self.capabilities.provider.clone()),
             state: self.last_state.clone(),
             band_stop: self.engine.band().stop,
             band_resume: self.engine.band().resume,
             policy: self.engine.policy(),
-            effective: effective_mode(self.engine.policy(), self.engine.features()),
+            effective: if self.provider_error.is_some()
+                || self.write_uncertain.is_some()
+                || self.engine.is_degraded()
+            {
+                winbattery_core::policy::EffectiveMode::Monitor
+            } else {
+                effective_mode(self.engine.policy(), self.engine.features())
+            },
             conflict: self.engine.conflict().clone(),
             bios_features: self.engine.features().to_vec(),
             last_error: self.last_error.clone(),
+            inventory_error: self.inventory_error.clone(),
+            provider_error: self
+                .provider_error
+                .clone()
+                .or_else(|| self.write_uncertain.clone()),
+            bios_controls: self
+                .inventory
+                .as_ref()
+                .map(|i| i.controls())
+                .unwrap_or_default(),
             charging: self.charging_report.clone(),
             rate: self.rates.series(),
             history: self.store.published(),
@@ -361,7 +551,11 @@ impl Worker {
                 .as_ref()
                 .map(|state| state.read_at_ms)
                 .unwrap_or(0),
+        };
+        if !status.reading_is_current(now_ms()) {
+            status.effective = winbattery_core::policy::EffectiveMode::Monitor;
         }
+        status
     }
 
     pub fn diagnostics(&self) -> DiagnosticsSnapshot {
@@ -376,53 +570,79 @@ impl Worker {
     pub fn set_band(&mut self, stop: u8) -> Result<()> {
         let previous = self.engine.band().stop;
         let band = ChargeBand::new(stop, DEFAULT_DELTA)?;
+        let mut next_settings = self.settings;
+        next_settings.stop = stop;
+        self.persist_settings(next_settings)
+            .context("persisting charge limit")?;
         self.engine.set_band(band);
-        if let Some(state) = self.last_state.clone() {
-            if band.release_on_raise(previous, &state) {
-                self.release(&state);
+        if self.engine.policy() != BiosPolicy::MonitorOnly && !self.engine.is_degraded() {
+            let fresh = self
+                .provider
+                .read()
+                .context("reading firmware before limit increase")?;
+            if stop > previous && self.capabilities.requires_ac && !fresh.ac_online {
+                anyhow::bail!(
+                    "charge limit saved; provider requires AC power to apply an increase"
+                );
+            }
+            if band.release_on_raise(previous, &fresh) {
+                self.write_firmware(
+                    ChargeMode::Auto,
+                    WriteAuthorization::LimitRaise {
+                        previous_stop: previous,
+                    },
+                )
+                .context("releasing firmware after limit increase")?;
             }
         }
         Ok(())
-    }
-
-    /// The owner raised the limit above a held pack: let it charge again in
-    /// the same request, instead of waiting for the pack to fall to the new
-    /// resume point on its own.
-    fn release(&mut self, state: &winbattery_core::charge::ChargeState) {
-        match self.provider.write_mode(ChargeMode::Auto) {
-            Ok(observed) => {
-                self.engine
-                    .record_write(ChargeMode::Auto, observed, now_ms());
-                self.record_event(
-                    "write_ok",
-                    format!("auto at {}% after the limit was raised", state.percent),
-                );
-                crate::log::line(format!(
-                    "write_ok auto at {}% (limit raised to {})",
-                    state.percent,
-                    self.engine.band().stop
-                ));
-                if let Ok(fresh) = self.provider.read() {
-                    self.set_state(fresh);
-                }
-            }
-            Err(error) => {
-                self.record_event("write_error", error.to_string());
-                crate::log::line(format!("write_error auto: {error:#}"));
-                self.last_error = Some(error.to_string());
-            }
-        }
     }
 
     pub fn set_policy(&mut self, policy: BiosPolicy) {
         self.engine.set_policy(policy);
     }
 
-    pub fn resolve(&mut self, resolution: ConflictResolution) {
-        self.engine.resolve(resolution, now_ms());
+    pub fn resolve(&mut self, resolution: ConflictResolution) -> Result<()> {
+        match resolution {
+            ConflictResolution::UseBios => {
+                let mut next_settings = self.settings;
+                next_settings.policy = BiosPolicy::MonitorOnly;
+                self.persist_settings(next_settings)
+                    .context("persisting monitor-only policy")?;
+                self.engine.set_policy(BiosPolicy::MonitorOnly);
+                self.engine.resolve(resolution, now_ms());
+            }
+            ConflictResolution::Retry => {
+                self.provider
+                    .read()
+                    .context("checking firmware before explicit retry")?;
+                self.engine.resolve(resolution, now_ms());
+                self.fail_open_attempted = false;
+                self.write_uncertain = None;
+                self.tick(true)
+                    .context("applying explicit firmware retry")?;
+            }
+        }
+        Ok(())
     }
 
     pub fn handle(&mut self, command: Command) {
+        let abandoned = match &command {
+            Command::Status(reply)
+            | Command::Diagnostics(reply)
+            | Command::SetBand { reply, .. }
+            | Command::SetPolicy { reply, .. }
+            | Command::Resolve { reply, .. }
+            | Command::RestoreAuto { reply }
+            | Command::ApplyOnce { reply }
+            | Command::SetBiosSetting { reply, .. }
+            | Command::Export { reply } => reply.is_closed(),
+            Command::Shutdown => false,
+        };
+        if abandoned {
+            return;
+        }
+        self.mutation = empty_mutation();
         match command {
             Command::Status(reply) => {
                 let _ = reply.send(Response::Status(self.status()));
@@ -430,44 +650,74 @@ impl Worker {
             Command::Diagnostics(reply) => {
                 let _ = reply.send(Response::Diagnostics(self.diagnostics()));
             }
-            Command::SetBand { stop, reply } => match self.set_band(stop) {
-                Ok(()) => {
-                    self.settings.stop = stop;
-                    let _ = settings::save(&self.settings);
-                    let _ = self.tick(true);
-                    let _ = reply.send(Response::Ok);
-                }
-                Err(error) => {
-                    let _ = reply.send(Response::Error {
-                        message: error.to_string(),
-                    });
-                }
-            },
+            Command::SetBand { stop, reply } => {
+                let result = self
+                    .set_band(stop)
+                    .and_then(|()| self.tick(true).context("applying updated charge limit"));
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
+            }
             Command::SetPolicy { policy, reply } => {
-                self.set_policy(policy);
-                self.settings.policy = policy;
-                let _ = settings::save(&self.settings);
-                let _ = self.tick(true);
-                let _ = reply.send(Response::Ok);
+                let result = (|| -> Result<()> {
+                    let mut next_settings = self.settings;
+                    next_settings.policy = policy;
+                    self.persist_settings(next_settings)
+                        .context("persisting BIOS policy")?;
+                    self.set_policy(policy);
+                    self.tick(true).context("applying BIOS policy")
+                })();
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
             }
             Command::Resolve { resolution, reply } => {
-                self.resolve(resolution);
-                let _ = reply.send(Response::Ok);
+                let result = self.resolve(resolution);
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
             }
-            Command::RestoreAuto { reply } => match self.provider.write_mode(ChargeMode::Auto) {
-                Ok(_) => {
+            Command::RestoreAuto { reply } => {
+                let result = (|| -> Result<()> {
+                    if self.engine.policy() == BiosPolicy::MonitorOnly || self.engine.is_degraded()
+                    {
+                        anyhow::bail!("restore is blocked by monitor-only or degraded state");
+                    }
+                    if !self.capabilities.supports_auto || !self.capabilities.supports_inhibit {
+                        anyhow::bail!(
+                            "restore is unavailable: provider does not support charge control"
+                        );
+                    }
+                    if self.provider_error.is_some() || self.write_uncertain.is_some() {
+                        anyhow::bail!(
+                            "restore is unavailable: provider is not writable; retry first"
+                        );
+                    }
+                    let mut next_settings = self.settings;
+                    next_settings.policy = BiosPolicy::MonitorOnly;
+                    self.persist_settings(next_settings)
+                        .context("persisting monitor-only policy")?;
                     self.set_policy(BiosPolicy::MonitorOnly);
-                    self.settings.policy = BiosPolicy::MonitorOnly;
-                    let _ = settings::save(&self.settings);
-                    let _ = self.tick(true);
-                    let _ = reply.send(Response::Ok);
-                }
-                Err(error) => {
-                    let _ = reply.send(Response::Error {
-                        message: error.to_string(),
-                    });
-                }
-            },
+                    self.restore_authorized = true;
+                    self.write_firmware(ChargeMode::Auto, WriteAuthorization::Restore)
+                        .context("restoring automatic firmware charging")?;
+                    Ok(())
+                })();
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
+            }
+            Command::ApplyOnce { reply } => {
+                let result = self.tick(true);
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
+            }
+            Command::SetBiosSetting {
+                id,
+                expected_current,
+                value,
+                reply,
+            } => {
+                let result = self.set_bios_setting(&id, &expected_current, &value);
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
+            }
             Command::Export { reply } => match self.export() {
                 Ok(path) => {
                     let _ = reply.send(Response::Exported { path });
@@ -480,6 +730,104 @@ impl Worker {
             },
             Command::Shutdown => {}
         }
+    }
+
+    fn set_bios_setting(&mut self, id: &str, expected_current: &str, value: &str) -> Result<()> {
+        if self.engine.policy() == BiosPolicy::MonitorOnly
+            || self.engine.is_degraded()
+            || self.provider_error.is_some()
+            || self.write_uncertain.is_some()
+        {
+            anyhow::bail!(
+                "BIOS edits are blocked by policy, degraded state, or unsupported provider"
+            );
+        }
+        if id.len() > 1024 || expected_current.len() > 1024 || value.len() > 1024 {
+            anyhow::bail!("BIOS edit exceeds input limits");
+        }
+        let inventory = self
+            .provider
+            .read_inventory()
+            .context("reading fresh BIOS metadata")?;
+        let setting = inventory
+            .resolve_edit(id, expected_current, value)
+            .map_err(anyhow::Error::msg)?;
+        if setting.current == value {
+            return Ok(());
+        }
+        self.mutation.firmware = MutationStep::Unknown;
+        if let Err(error) = self
+            .provider
+            .write_bios_setting(id, expected_current, value)
+        {
+            self.write_uncertain = Some(format!("BIOS write outcome unknown: {error}"));
+            return Err(error).context("BIOS write outcome not confirmed; no retry performed");
+        }
+        self.mutation.firmware = MutationStep::Succeeded;
+        self.mutation.read_back = MutationStep::Unknown;
+        let inventory = match self.provider.read_inventory() {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                self.write_uncertain = Some(format!(
+                    "BIOS write accepted; read-back unavailable: {error}"
+                ));
+                self.inventory = None;
+                self.inventory_error = Some(error.to_string());
+                return Err(error).context("BIOS write accepted; read-back unavailable");
+            }
+        };
+        let current = inventory
+            .named()
+            .filter(|s| s.id() == id)
+            .collect::<Vec<_>>();
+        if current.len() != 1 || current[0].current != value {
+            self.mutation.read_back = MutationStep::Failed;
+            self.write_uncertain = Some(
+                "BIOS write accepted; requested value unconfirmed, may require restart".into(),
+            );
+            self.inventory = Some(inventory);
+            anyhow::bail!(
+                "BIOS write accepted; requested value not confirmed (may need restart); no retry or rollback performed"
+            );
+        }
+        self.mutation.read_back = MutationStep::Succeeded;
+        self.engine.set_features(charge_features(&inventory));
+        self.inventory = Some(inventory);
+        self.inventory_at_ms = now_ms();
+        self.inventory_error = None;
+        self.record_event("bios_write_ok", id.to_string());
+        Ok(())
+    }
+
+    fn persist_settings(&mut self, settings: Settings) -> Result<()> {
+        self.mutation.persistence = MutationStep::Failed;
+        (self.save_settings)(&settings)?;
+        self.settings = settings;
+        self.mutation.persistence = MutationStep::Succeeded;
+        Ok(())
+    }
+
+    fn mutation_response(&mut self, result: Result<()>) -> Response {
+        self.mutation.completed = result.is_ok();
+        match result {
+            Ok(()) => {
+                self.mutation.message =
+                    "Request completed; firmware success is reported only after read-back".into()
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.last_error = Some(message.clone());
+                self.mutation.message = message;
+                if self.mutation.persistence == MutationStep::NotAttempted
+                    && self.mutation.firmware == MutationStep::NotAttempted
+                {
+                    return Response::Error {
+                        message: self.mutation.message.clone(),
+                    };
+                }
+            }
+        }
+        Response::Mutation(self.mutation.clone())
     }
 
     /// Write a redacted bundle to a service-owned directory.
@@ -517,20 +865,33 @@ impl Worker {
 
 pub fn spawn_worker(
     settings: Settings,
-) -> (
+) -> Result<(
     std::thread::JoinHandle<()>,
-    std::sync::mpsc::Sender<Command>,
-) {
-    let (sender, receiver) = std::sync::mpsc::channel();
+    std::sync::mpsc::SyncSender<Command>,
+)> {
+    spawn_worker_with(move || Worker::new(settings))
+}
+
+fn spawn_worker_with<P: ChargeControl + 'static>(
+    initialize: impl FnOnce() -> Result<Worker<P>> + Send + 'static,
+) -> Result<(
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::SyncSender<Command>,
+)> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+    let (ready_send, ready_receive) = std::sync::mpsc::sync_channel(1);
+    let (activate_send, activate_receive) = std::sync::mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
-        let mut worker = match Worker::new(settings) {
+        let mut worker = match initialize() {
             Ok(worker) => worker,
             Err(error) => {
-                crate::log::line(format!("worker initialization failed: {error:#}"));
-                eprintln!("worker initialization failed: {error:#}");
+                let _ = ready_send.send(Err(format!("{error:#}")));
                 return;
             }
         };
+        if ready_send.send(Ok(())).is_err() || activate_receive.recv().is_err() {
+            return;
+        }
 
         // The tick is driven by a deadline, never by the channel going quiet.
         // A window that polls status every three seconds kept `recv_timeout`
@@ -557,12 +918,32 @@ pub fn spawn_worker(
             }
         }
     });
-    (handle, sender)
+    match ready_receive.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {
+            activate_send
+                .send(())
+                .context("activating service worker")?;
+            Ok((handle, sender))
+        }
+        Ok(Err(error)) => {
+            let _ = handle.join();
+            anyhow::bail!("worker initialization failed: {error}")
+        }
+        Err(error) => anyhow::bail!("worker readiness unavailable: {error}"),
+    }
 }
 
 pub fn run_console(stop: u8, policy: BiosPolicy, apply: bool, once: bool) -> Result<()> {
+    if apply {
+        anyhow::bail!("console firmware writes are disabled; use the LocalSystem service");
+    }
     let settings = Settings { stop, policy };
-    let mut worker = Worker::new(settings)?;
+    let mut worker = Worker::initialize(
+        Provider::detect(),
+        settings,
+        settings::save,
+        Store::disabled(),
+    )?;
     loop {
         if let Err(error) = worker.tick(apply) {
             eprintln!("tick failed: {error:#}");
@@ -605,3 +986,16 @@ fn now_ms() -> u64 {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
+
+fn empty_mutation() -> MutationOutcome {
+    MutationOutcome {
+        completed: false,
+        persistence: MutationStep::NotAttempted,
+        firmware: MutationStep::NotAttempted,
+        read_back: MutationStep::NotAttempted,
+        message: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

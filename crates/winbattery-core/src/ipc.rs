@@ -9,7 +9,7 @@ use crate::policy::{BiosPolicy, EffectiveMode};
 use crate::rate::RateSeries;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\WinBattery";
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -27,6 +27,12 @@ pub enum Request {
         resolution: ConflictResolution,
     },
     RestoreAuto,
+    ApplyOnce,
+    SetBiosSetting {
+        id: String,
+        expected_current: String,
+        value: String,
+    },
     /// The service chooses the destination; the client never supplies a path.
     ExportDiagnostics,
 }
@@ -38,6 +44,7 @@ pub enum Response {
     Status(StatusSnapshot),
     Diagnostics(DiagnosticsSnapshot),
     Ok,
+    Mutation(MutationOutcome),
     Exported { path: String },
     Error { message: String },
 }
@@ -55,6 +62,12 @@ pub struct StatusSnapshot {
     pub conflict: ConflictState,
     pub bios_features: Vec<BiosFeature>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub bios_controls: Vec<crate::bios::BiosControl>,
+    #[serde(default)]
+    pub inventory_error: Option<String>,
+    #[serde(default)]
+    pub provider_error: Option<String>,
     /// What the service can prove about charging, separate from what the
     /// firmware was asked to do.
     #[serde(default)]
@@ -70,6 +83,39 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub record: RecordStatus,
     pub updated_at_ms: u64,
+}
+
+impl StatusSnapshot {
+    /// Whether error-free battery evidence is present and at most fifteen seconds old.
+    pub fn reading_is_current(&self, now_ms: u64) -> bool {
+        self.last_error.is_none()
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.read_at_ms == self.updated_at_ms)
+            && self.updated_at_ms > 0
+            && self.updated_at_ms <= now_ms
+            && now_ms - self.updated_at_ms <= crate::charging::GAP_MS
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationStep {
+    NotAttempted,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationOutcome {
+    #[serde(default)]
+    pub completed: bool,
+    pub persistence: MutationStep,
+    pub firmware: MutationStep,
+    pub read_back: MutationStep,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

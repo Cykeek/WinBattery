@@ -1,3 +1,4 @@
+use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -209,27 +210,202 @@ mod acl_tests {
     }
 }
 
-pub fn load() -> Settings {
-    let path = settings_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Settings::default();
+/// Load settings without hiding read or parse failures.
+pub fn load_checked() -> std::io::Result<Settings> {
+    load_from(&settings_path())
+}
+
+fn load_from(path: &Path) -> std::io::Result<Settings> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(error) => return Err(error),
     };
-    let mut settings: Settings = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut settings: Settings = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
     // The band tightened to 80..=95. A file written by an older build must not
     // stop the worker from starting, so the stored value is clamped on read.
     settings.stop = settings.stop.clamp(MIN_STOP, MAX_STOP);
-    settings
+    Ok(settings)
 }
 
 pub fn save(settings: &Settings) -> std::io::Result<()> {
-    let path = settings_path();
+    save_to(&settings_path(), settings)
+}
+
+fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if !(MIN_STOP..=MAX_STOP).contains(&settings.stop) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("stop must be {MIN_STOP}..={MAX_STOP}"),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    // Write-then-rename so a crash never leaves a half-written settings file.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, &path)
+    write_atomic(path, &bytes, None)
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    secure: Option<fn(&Path) -> Result<()>>,
+) -> std::io::Result<()> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = (|| {
+        if let Some(secure) = secure {
+            secure(&temporary).map_err(Error::other)?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    fn folder() -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("winbattery-settings-{}-{n}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persistence_missing_settings_use_defaults() {
+        let dir = folder();
+        let settings = load_from(&dir.join("settings.json")).unwrap();
+        assert_eq!(settings.stop, Settings::default().stop);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_invalid_settings_are_an_error_not_defaults() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        fs::write(&path, b"not json").unwrap();
+        assert!(load_from(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_unreadable_settings_are_an_error_not_defaults() {
+        let dir = folder();
+        assert!(load_from(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_settings_round_trip_preserves_policy_and_clamps_legacy_stop() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        save_to(&path, &Settings::default()).unwrap();
+        save_to(
+            &path,
+            &Settings {
+                stop: MAX_STOP,
+                policy: BiosPolicy::MonitorOnly,
+            },
+        )
+        .unwrap();
+        assert_eq!(load_from(&path).unwrap().stop, MAX_STOP);
+        assert_eq!(load_from(&path).unwrap().policy, BiosPolicy::MonitorOnly);
+        fs::write(&path, br#"{"stop":100,"policy":"automatic"}"#).unwrap();
+        assert_eq!(load_from(&path).unwrap().stop, MAX_STOP);
+        fs::write(&path, br#"{"stop":20}"#).unwrap();
+        assert_eq!(load_from(&path).unwrap().stop, MIN_STOP);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_invalid_settings_do_not_replace_saved_settings() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        save_to(&path, &Settings::default()).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(
+            save_to(
+                &path,
+                &Settings {
+                    stop: MAX_STOP + 1,
+                    ..Settings::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_existing_settings_staging_is_not_overwritten() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        save_to(&path, &Settings::default()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let staged = path.with_extension("json.tmp");
+        fs::write(&staged, b"previous interrupted save").unwrap();
+        assert!(
+            save_to(
+                &path,
+                &Settings {
+                    stop: MAX_STOP,
+                    ..Settings::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(staged).unwrap(), b"previous interrupted save");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failed_security_keeps_the_previous_file_and_removes_staging() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        fs::write(&path, b"previous settings").unwrap();
+
+        let result = write_atomic(&path, b"new settings", Some(|_| anyhow::bail!("denied")));
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous settings");
+        assert!(!dir.join("settings.json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failed_replace_preserves_target_and_removes_own_staging() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("evidence"), b"keep").unwrap();
+
+        assert!(save_to(&path, &Settings::default()).is_err());
+
+        assert_eq!(fs::read(path.join("evidence")).unwrap(), b"keep");
+        assert!(!dir.join("settings.json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

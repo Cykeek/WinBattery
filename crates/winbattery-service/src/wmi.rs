@@ -23,8 +23,8 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemContext, IWbemLocator, IWbemServices,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
-    WbemLocator,
+    WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+    WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows::core::{BSTR, IUnknown, Interface, PCWSTR};
 
@@ -46,6 +46,8 @@ pub enum WmiError {
     UnexpectedType(String, VARENUM),
     #[error("WMI method returned no output parameters")]
     NoOutput,
+    #[error("WMI operation exceeded its bounded wait or result limit")]
+    Limit,
 }
 
 struct ComGuard {
@@ -95,7 +97,7 @@ impl WmiConnection {
                 &BSTR::default(),
                 &BSTR::default(),
                 &BSTR::default(),
-                0,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
                 &BSTR::default(),
                 None::<&IWbemContext>,
             )?
@@ -122,16 +124,22 @@ impl WmiConnection {
 
     pub fn get_object(&self, path: &str) -> Result<WmiObject, WmiError> {
         let mut object = None;
+        let mut call = None;
         unsafe {
             self.services.GetObject(
                 &BSTR::from(path),
-                WBEM_GENERIC_FLAG_TYPE(0),
+                WBEM_FLAG_RETURN_IMMEDIATELY,
                 None::<&IWbemContext>,
                 Some(&mut object),
-                None,
+                Some(&mut call),
             )?;
         }
-        Ok(WmiObject::new(object.ok_or(WmiError::Empty)?))
+        let object = if let Some(call) = call {
+            unsafe { call.GetResultObject(3_000)? }
+        } else {
+            object.ok_or(WmiError::Empty)?
+        };
+        Ok(WmiObject::new(object))
     }
 
     pub fn query(&self, wql: &str) -> Result<Vec<WmiObject>, WmiError> {
@@ -145,10 +153,22 @@ impl WmiConnection {
         };
 
         let mut result = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
+            if std::time::Instant::now() >= deadline || result.len() >= 2048 {
+                return Err(WmiError::Limit);
+            }
             let mut objects = [None];
             let mut returned = 0u32;
-            unsafe { enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned) }.ok()?;
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            let status = unsafe { enumerator.Next(remaining, &mut objects, &mut returned) };
+            status.ok()?;
+            if status.0 == WBEM_S_TIMEDOUT.0 {
+                return Err(WmiError::Limit);
+            }
             if returned == 0 {
                 break;
             }
@@ -166,18 +186,24 @@ impl WmiConnection {
         in_params: &WmiObject,
     ) -> Result<WmiObject, WmiError> {
         let mut out = None;
+        let mut call = None;
         unsafe {
             self.services.ExecMethod(
                 &BSTR::from(class),
                 &BSTR::from(method),
-                WBEM_GENERIC_FLAG_TYPE(0),
+                WBEM_FLAG_RETURN_IMMEDIATELY,
                 None::<&IWbemContext>,
                 &in_params.inner,
                 Some(&mut out),
-                None,
+                Some(&mut call),
             )?;
         }
-        Ok(WmiObject::new(out.ok_or(WmiError::NoOutput)?))
+        let out = if let Some(call) = call {
+            unsafe { call.GetResultObject(3_000)? }
+        } else {
+            out.ok_or(WmiError::NoOutput)?
+        };
+        Ok(WmiObject::new(out))
     }
 }
 
@@ -235,7 +261,9 @@ impl WmiObject {
                 vt if vt == VT_BOOL => Ok(inner.Anonymous.boolVal.0 != 0),
                 vt if vt == VT_I4 => Ok(inner.Anonymous.lVal != 0),
                 vt if vt == VT_UI4 => Ok(inner.Anonymous.ulVal != 0),
-                vt if vt == VT_NULL || vt == VT_EMPTY => Ok(false),
+                vt if vt == VT_NULL || vt == VT_EMPTY => {
+                    Err(WmiError::MissingProperty(name.to_string()))
+                }
                 vt => Err(WmiError::UnexpectedType(name.to_string(), vt)),
             }
         };
@@ -247,18 +275,18 @@ impl WmiObject {
 
     pub fn get_u8_array(&self, name: &str) -> Result<Vec<u8>, WmiError> {
         let mut value = self.variant(name)?;
-        let result = unsafe {
+        let result = (|| unsafe {
             let inner = &*value.Anonymous.Anonymous;
             if inner.vt != (VT_ARRAY | VT_UI1) {
                 Err(WmiError::UnexpectedType(name.to_string(), inner.vt))
             } else {
                 let array = inner.Anonymous.parray;
                 if array.is_null() {
-                    Ok(Vec::new())
+                    Err(WmiError::MissingProperty(name.to_string()))
                 } else {
                     let lower = SafeArrayGetLBound(array, 1)?;
                     let upper = SafeArrayGetUBound(array, 1)?;
-                    let mut bytes = Vec::with_capacity((upper - lower + 1).max(0) as usize);
+                    let mut bytes = Vec::with_capacity(array_length(lower, upper)?);
                     for index in lower..=upper {
                         let mut byte = 0u8;
                         SafeArrayGetElement(array, &index, &mut byte as *mut u8 as *mut c_void)?;
@@ -267,7 +295,7 @@ impl WmiObject {
                     Ok(bytes)
                 }
             }
-        };
+        })();
         unsafe {
             let _ = VariantClear(&mut value);
         }
@@ -276,18 +304,18 @@ impl WmiObject {
 
     pub fn get_string_array(&self, name: &str) -> Result<Vec<String>, WmiError> {
         let mut value = self.variant(name)?;
-        let result = unsafe {
+        let result = (|| unsafe {
             let inner = &*value.Anonymous.Anonymous;
             if inner.vt != (VT_ARRAY | VT_BSTR) {
                 Err(WmiError::UnexpectedType(name.to_string(), inner.vt))
             } else {
                 let array = inner.Anonymous.parray;
                 if array.is_null() {
-                    Ok(Vec::new())
+                    Err(WmiError::MissingProperty(name.to_string()))
                 } else {
                     let lower = SafeArrayGetLBound(array, 1)?;
                     let upper = SafeArrayGetUBound(array, 1)?;
-                    let mut strings = Vec::with_capacity((upper - lower + 1).max(0) as usize);
+                    let mut strings = Vec::with_capacity(array_length(lower, upper)?);
                     for index in lower..=upper {
                         let mut bstr = BSTR::default();
                         SafeArrayGetElement(array, &index, &mut bstr as *mut BSTR as *mut c_void)?;
@@ -296,7 +324,7 @@ impl WmiObject {
                     Ok(strings)
                 }
             }
-        };
+        })();
         unsafe {
             let _ = VariantClear(&mut value);
         }
@@ -350,6 +378,15 @@ impl WmiObject {
         Ok(())
     }
 
+    pub fn put_string(&self, name: &str, value: &str) -> Result<(), WmiError> {
+        let mut variant = VARIANT::from(BSTR::from(value));
+        let result = unsafe { self.inner.Put(&BSTR::from(name), 0, &variant, 0) };
+        unsafe {
+            let _ = VariantClear(&mut variant);
+        }
+        result.map_err(WmiError::from)
+    }
+
     pub fn put_u8_array(&self, name: &str, bytes: &[u8]) -> Result<(), WmiError> {
         let array = unsafe { SafeArrayCreateVector(VT_UI1, 0, bytes.len() as u32) };
         if array.is_null() {
@@ -357,22 +394,22 @@ impl WmiObject {
                 windows::Win32::Foundation::E_OUTOFMEMORY,
             )));
         }
-        for (index, byte) in bytes.iter().enumerate() {
-            unsafe {
-                SafeArrayPutElement(array, &(index as i32), byte as *const u8 as *const c_void)?;
-            }
-        }
-
         let mut variant = VARIANT::default();
         unsafe {
             let inner = &mut *variant.Anonymous.Anonymous;
             inner.vt = VT_ARRAY | VT_UI1;
             inner.Anonymous.parray = array;
-            let put = self.inner.Put(&BSTR::from(name), 0, &variant, 0);
-            let _ = VariantClear(&mut variant);
-            put?;
         }
-        Ok(())
+        let result = (|| unsafe {
+            for (index, byte) in bytes.iter().enumerate() {
+                SafeArrayPutElement(array, &(index as i32), byte as *const u8 as *const c_void)?;
+            }
+            self.inner.Put(&BSTR::from(name), 0, &variant, 0)
+        })();
+        unsafe {
+            let _ = VariantClear(&mut variant);
+        }
+        result.map_err(WmiError::from)
     }
 
     pub fn put_object(&self, name: &str, object: &WmiObject) -> Result<(), WmiError> {
@@ -404,5 +441,27 @@ impl WmiObject {
             WmiObject::new(in_signature.ok_or(WmiError::Empty)?),
             WmiObject::new(out_signature.ok_or(WmiError::Empty)?),
         ))
+    }
+}
+
+fn array_length(lower: i32, upper: i32) -> Result<usize, WmiError> {
+    let length = i64::from(upper) - i64::from(lower) + 1;
+    if !(0..=4096).contains(&length) {
+        return Err(WmiError::Limit);
+    }
+    Ok(length as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_array_bounds_cannot_overflow_or_exceed_budget() {
+        assert_eq!(array_length(0, 3).unwrap(), 4);
+        assert_eq!(array_length(0, -1).unwrap(), 0);
+        assert!(array_length(i32::MIN, i32::MAX).is_err());
+        assert!(array_length(0, 4096).is_err());
+        assert!(array_length(2, 0).is_err());
     }
 }

@@ -1,3 +1,69 @@
 pub mod hp;
 
 pub use hp::HpProvider;
+
+use winbattery_core::bios::BiosInventory;
+use winbattery_core::charge::{ChargeMode, ChargeState};
+use winbattery_core::provider::{Capabilities, ChargeControl, ProviderError};
+
+pub enum Provider {
+    Hp(Box<HpProvider>),
+    Unsupported(String),
+}
+
+impl Provider {
+    pub fn detect() -> Self {
+        match HpProvider::new() {
+            Ok(provider) => Self::Hp(Box::new(provider)),
+            Err(error) => Self::Unsupported(error.to_string()),
+        }
+    }
+}
+
+impl ChargeControl for Provider {
+    fn probe(&mut self) -> Result<Capabilities, ProviderError> {
+        match self {
+            Self::Hp(provider) => provider.probe(),
+            Self::Unsupported(reason) => Ok(Capabilities {
+                provider: "unsupported".into(),
+                supports_inhibit: false,
+                supports_auto: false,
+                requires_ac: false,
+                quirks: vec![reason.clone()],
+            }),
+        }
+    }
+
+    fn read(&mut self) -> Result<ChargeState, ProviderError> {
+        match self {
+            Self::Hp(provider) => provider.read(),
+            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+        }
+    }
+
+    fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError> {
+        match self {
+            Self::Hp(provider) => provider.write_mode(mode),
+            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+        }
+    }
+
+    fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
+        match self {
+            Self::Hp(provider) => provider.read_inventory(),
+            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+        }
+    }
+
+    fn write_bios_setting(
+        &mut self,
+        id: &str,
+        expected_current: &str,
+        value: &str,
+    ) -> Result<(), ProviderError> {
+        match self {
+            Self::Hp(provider) => provider.write_bios_setting(id, expected_current, value),
+            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+        }
+    }
+}

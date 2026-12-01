@@ -18,7 +18,6 @@ mod settings;
 mod wmi;
 
 use provider::HpProvider;
-use winbattery_core::charge::ChargeMode;
 use winbattery_core::conflict::ConflictResolution;
 use winbattery_core::ipc::{Request, Response};
 use winbattery_core::policy::BiosPolicy;
@@ -26,6 +25,7 @@ use winbattery_core::provider::ChargeControl;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    validate_args(&args)?;
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
 
     if has("--help") || has("-h") {
@@ -50,13 +50,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if has("--pipe-test") {
-        let runtime = tokio::runtime::Runtime::new()?;
-        let acl = pipe::create_pipe_acl();
-        match runtime.block_on(async { pipe::create_pipe(&acl) }) {
-            Ok(_) => println!("pipe created successfully"),
-            Err(error) => println!("pipe creation failed: {error:?}"),
-        }
-        return Ok(());
+        anyhow::bail!("production pipe probing is disabled; run the isolated transport tests");
     }
 
     if has("--client") {
@@ -65,31 +59,30 @@ fn main() -> anyhow::Result<()> {
             "status" => Request::GetStatus,
             "diagnostics" => Request::GetDiagnostics,
             "band" => Request::SetBand {
-                stop: value_after(&args, "--stop")
-                    .and_then(|value| value.parse::<u8>().ok())
-                    .unwrap_or(80),
+                stop: parse_stop(&args)?.ok_or_else(|| anyhow::anyhow!("band requires --stop"))?,
             },
             "policy" => Request::SetPolicy {
-                policy: parse_policy(&args),
+                policy: parse_policy(&args)?
+                    .ok_or_else(|| anyhow::anyhow!("policy requires --policy"))?,
             },
             "resolve" => Request::ResolveConflict {
                 resolution: match value_after(&args, "--resolution").as_deref() {
                     Some("retry") => ConflictResolution::Retry,
-                    _ => ConflictResolution::UseBios,
+                    Some("use-bios") => ConflictResolution::UseBios,
+                    _ => anyhow::bail!("resolution must be retry or use-bios"),
                 },
             },
             "restore" => Request::RestoreAuto,
+            "apply" => Request::ApplyOnce,
             "export" => Request::ExportDiagnostics,
             other => {
-                eprintln!("unknown client request: {other}");
-                return Ok(());
+                anyhow::bail!("unknown client request: {other}");
             }
         };
 
         let runtime = tokio::runtime::Runtime::new()?;
         let response: Response = runtime.block_on(client::request(&request))?;
-        println!("{}", serde_json::to_string_pretty(&response)?);
-        return Ok(());
+        return print_response(response);
     }
 
     if has("--instances") {
@@ -146,30 +139,31 @@ fn main() -> anyhow::Result<()> {
     }
 
     if has("--restore") {
-        let mut provider = HpProvider::new()?;
-        provider.write_mode(ChargeMode::Auto)?;
-        println!("{}", serde_json::to_string_pretty(&provider.read()?)?);
-        return Ok(());
+        let runtime = tokio::runtime::Runtime::new()?;
+        let response = runtime.block_on(client::request(&Request::RestoreAuto))?;
+        return print_response(response);
     }
-    let stop = value_after(&args, "--stop")
-        .and_then(|value| value.parse::<u8>().ok())
-        .unwrap_or(80);
-    let policy = parse_policy(&args);
-    let apply = has("--apply");
+
+    if has("--status") || has("--apply") {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let request = if has("--apply") {
+            Request::ApplyOnce
+        } else {
+            Request::GetStatus
+        };
+        return print_response(runtime.block_on(client::request(&request))?);
+    }
+
+    let settings = settings::load_checked()?;
+    let stop = parse_stop(&args)?.unwrap_or(settings.stop);
+    let policy = parse_policy(&args)?.unwrap_or(settings.policy);
 
     if has("--run") {
-        return service::run_console(stop, policy, apply, false);
+        return service::run_console(stop, policy, false, false);
     }
 
     if has("--once") {
-        return service::run_console(stop, policy, apply, true);
-    }
-
-    if has("--status") {
-        let mut worker = service::Worker::new(settings::Settings { stop, policy })?;
-        worker.tick(false)?;
-        println!("{}", serde_json::to_string_pretty(&worker.status())?);
-        return Ok(());
+        return service::run_console(stop, policy, false, true);
     }
 
     print_help();
@@ -183,11 +177,155 @@ fn value_after(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-fn parse_policy(args: &[String]) -> BiosPolicy {
+fn parse_policy(args: &[String]) -> anyhow::Result<Option<BiosPolicy>> {
     match value_after(args, "--policy").as_deref() {
-        Some("always") => BiosPolicy::Always,
-        Some("monitor-only") | Some("monitor") => BiosPolicy::MonitorOnly,
-        _ => BiosPolicy::Automatic,
+        Some("always") => Ok(Some(BiosPolicy::Always)),
+        Some("monitor-only") | Some("monitor") => Ok(Some(BiosPolicy::MonitorOnly)),
+        Some("automatic") => Ok(Some(BiosPolicy::Automatic)),
+        None => Ok(None),
+        Some(value) => anyhow::bail!("invalid policy: {value}"),
+    }
+}
+
+fn parse_stop(args: &[String]) -> anyhow::Result<Option<u8>> {
+    let Some(value) = value_after(args, "--stop") else {
+        return Ok(None);
+    };
+    let stop: u8 = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid stop: {value}"))?;
+    anyhow::ensure!(
+        (winbattery_core::band::MIN_STOP..=winbattery_core::band::MAX_STOP).contains(&stop),
+        "stop must be 80..=95"
+    );
+    Ok(Some(stop))
+}
+
+fn validate_args(args: &[String]) -> anyhow::Result<()> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    let commands = [
+        "--help",
+        "-h",
+        "--console",
+        "--install",
+        "--uninstall",
+        "--pipe-test",
+        "--client",
+        "--instances",
+        "--debug-bios",
+        "--probe",
+        "--restore",
+        "--run",
+        "--once",
+        "--status",
+    ];
+    let mut command = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        anyhow::ensure!(seen.insert(flag), "duplicate option: {flag}");
+        if commands.contains(&flag) {
+            anyhow::ensure!(
+                command.replace(flag).is_none(),
+                "choose exactly one command"
+            );
+        } else {
+            anyhow::ensure!(
+                ["--stop", "--policy", "--resolution", "--apply"].contains(&flag),
+                "unknown option: {flag}"
+            );
+        }
+        if ["--stop", "--policy", "--resolution", "--client"].contains(&flag) {
+            index += 1;
+            anyhow::ensure!(
+                args.get(index)
+                    .is_some_and(|value| !value.is_empty() && !value.starts_with('-')),
+                "missing value for {flag}"
+            );
+        }
+        index += 1;
+    }
+    let command = command.ok_or_else(|| anyhow::anyhow!("a command is required"))?;
+    let client = value_after(args, "--client");
+    if command == "--client" {
+        anyhow::ensure!(
+            matches!(
+                client.as_deref(),
+                Some(
+                    "status"
+                        | "diagnostics"
+                        | "band"
+                        | "policy"
+                        | "resolve"
+                        | "restore"
+                        | "export"
+                        | "apply"
+                )
+            ),
+            "unknown client request"
+        );
+        if client.as_deref() == Some("band") {
+            anyhow::ensure!(seen.contains("--stop"), "band requires --stop");
+        }
+        if client.as_deref() == Some("policy") {
+            anyhow::ensure!(seen.contains("--policy"), "policy requires --policy");
+        }
+        if client.as_deref() == Some("resolve") {
+            anyhow::ensure!(
+                seen.contains("--resolution"),
+                "resolve requires --resolution"
+            );
+        }
+    }
+    if seen.contains("--stop") {
+        anyhow::ensure!(
+            matches!(command, "--once" | "--run") || client.as_deref() == Some("band"),
+            "--stop is not valid for this command"
+        );
+    }
+    if seen.contains("--policy") {
+        anyhow::ensure!(
+            matches!(command, "--once" | "--run") || client.as_deref() == Some("policy"),
+            "--policy is not valid for this command"
+        );
+    }
+    if seen.contains("--resolution") {
+        anyhow::ensure!(
+            client.as_deref() == Some("resolve"),
+            "--resolution requires --client resolve"
+        );
+        anyhow::ensure!(
+            matches!(
+                value_after(args, "--resolution").as_deref(),
+                Some("retry" | "use-bios")
+            ),
+            "resolution must be retry or use-bios"
+        );
+    }
+    if seen.contains("--apply") {
+        anyhow::ensure!(
+            command == "--once",
+            "--apply requires --once; the service owns the enforcement loop"
+        );
+        anyhow::ensure!(
+            !seen.contains("--stop") && !seen.contains("--policy"),
+            "--apply uses the service settings; use --client band or policy separately"
+        );
+    }
+    parse_stop(args)?;
+    parse_policy(args)?;
+    Ok(())
+}
+
+fn print_response(response: Response) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    match response {
+        Response::Error { message } => anyhow::bail!(message),
+        Response::Mutation(outcome) if !outcome.completed => anyhow::bail!(outcome.message),
+        _ => Ok(()),
     }
 }
 
@@ -197,27 +335,78 @@ fn print_help() {
          \n\
          Usage:\n\
            winbattery-service                         run as a Windows service (SCM)\n\
-           winbattery-service --console               run the service in the foreground\n\
+            winbattery-service --console               disabled; use the installed service\n\
            winbattery-service --probe                 read firmware state and BIOS inventory\n\
-           winbattery-service --status                one read, no write, print status JSON\n\
-           winbattery-service --once [--apply]        one enforcement tick, optionally write\n\
-           winbattery-service --run  [--apply]        enforcement loop every 5 seconds\n\
-           winbattery-service --restore               set firmware back to auto\n\
-           winbattery-service --install               install the auto-start Windows service\n\
+            winbattery-service --status                query status through the service\n\
+            winbattery-service --once                  read-only observer; no record writes\n\
+            winbattery-service --once --apply          ask the service to apply its settings\n\
+            winbattery-service --run                   read-only observer loop\n\
+            winbattery-service --restore               ask the service to restore auto\n\
+            winbattery-service --install               disabled; use the elevated app\n\
            winbattery-service --uninstall             remove the Windows service\n\
            winbattery-service --client status         query the running service\n\
            winbattery-service --client band --stop 80 set the band through the pipe\n\
            winbattery-service --client policy --policy always\n\
-           winbattery-service --client diagnostics    full diagnostics JSON\n\
-           winbattery-service --client export         write a diagnostics bundle\n\
+            winbattery-service --client diagnostics    full diagnostics JSON\n\
+            winbattery-service --client export         write a diagnostics bundle\n\
+            winbattery-service --client apply          apply the service's loaded settings\n\
+            winbattery-service --client resolve --resolution retry|use-bios\n\
          \n\
          Options:\n\
-           --stop N                            stop threshold, default 80\n\
+            --stop N                            80..=95; observer default: checked settings\n\
            --policy automatic|always|monitor-only\n\
-           --apply                             allow firmware writes\n\
+            --apply                             only with --once; no local settings overrides\n\
          \n\
          Diagnostics:\n\
            winbattery-service --instances             list HP BIOS WMI instances\n\
            winbattery-service --debug-bios            list raw BIOS property types"
     );
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn invalid_policy_is_not_silently_automatic() {
+        assert!(parse_policy(&args(&["--policy", "typo"])).is_err());
+    }
+
+    #[test]
+    fn stop_rejects_parse_and_range_errors() {
+        assert!(parse_stop(&args(&["--stop", "oops"])).is_err());
+        assert!(parse_stop(&args(&["--stop", "79"])).is_err());
+        assert_eq!(parse_stop(&args(&["--stop", "95"])).unwrap(), Some(95));
+    }
+
+    #[test]
+    fn direct_apply_requires_once_and_uses_service_settings() {
+        assert!(validate_args(&args(&["--run", "--apply"])).is_err());
+        assert!(validate_args(&args(&["--once", "--apply", "--stop", "90"])).is_err());
+        assert!(validate_args(&args(&["--once", "--apply"])).is_ok());
+    }
+
+    #[test]
+    fn incomplete_mutation_outcome_is_an_error() {
+        let result = print_response(Response::Mutation(winbattery_core::ipc::MutationOutcome {
+            completed: false,
+            persistence: winbattery_core::ipc::MutationStep::Succeeded,
+            firmware: winbattery_core::ipc::MutationStep::Unknown,
+            read_back: winbattery_core::ipc::MutationStep::Unknown,
+            message: "not verified".into(),
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn invalid_and_conflicting_cli_options_are_rejected() {
+        assert!(validate_args(&args(&["--client", "band", "--stop", "x"])).is_err());
+        assert!(validate_args(&args(&["--client", "resolve", "--resolution", "typo"])).is_err());
+        assert!(validate_args(&args(&["--status", "--restore"])).is_err());
+        assert!(validate_args(&args(&["--client", "apply"])).is_ok());
+    }
 }

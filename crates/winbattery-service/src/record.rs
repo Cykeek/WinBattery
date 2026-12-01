@@ -6,6 +6,7 @@
 //! the history but cannot forge the seal that protects it.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -59,20 +60,15 @@ impl Store {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(error) => {
-                crate::log::line(format!("record unreadable: {error}"));
-                store.state = RecordState::Unreadable;
-                store.history.incident_at_ms = now_ms;
-                return Ok(store);
-            }
+            Err(error) => return Err(error).context("reading the record"),
         };
 
         let Some(split) = bytes.iter().position(|byte| *byte == b'\n') else {
-            store.quarantine(now_ms, RecordState::Unreadable);
+            store.quarantine(now_ms, RecordState::Unreadable)?;
             return Ok(store);
         };
         let Ok(seal) = serde_json::from_slice::<Seal>(&bytes[..split]) else {
-            store.quarantine(now_ms, RecordState::Unreadable);
+            store.quarantine(now_ms, RecordState::Unreadable)?;
             return Ok(store);
         };
         let record = &bytes[split + 1..];
@@ -84,34 +80,31 @@ impl Store {
                     store.saved_at_ms = seal.saved_at_ms;
                     store.state = RecordState::Sealed;
                 }
-                Err(_) => store.quarantine(now_ms, RecordState::Unreadable),
+                Err(_) => store.quarantine(now_ms, RecordState::Unreadable)?,
             },
-            Verdict::Modified => store.quarantine(now_ms, RecordState::Modified),
-            Verdict::Unreadable => store.quarantine(now_ms, RecordState::Unreadable),
+            Verdict::Modified => store.quarantine(now_ms, RecordState::Modified)?,
+            Verdict::Unreadable => store.quarantine(now_ms, RecordState::Unreadable)?,
         }
         Ok(store)
     }
 
     /// Keep the evidence, start a clean chain, and remember the incident
     /// inside it: a recovered record must not read as if nothing happened.
-    fn quarantine(&mut self, now_ms: u64, verdict: RecordState) {
+    fn quarantine(&mut self, now_ms: u64, verdict: RecordState) -> Result<()> {
+        let path = self.dir.join(FILE);
+        let kept = self.dir.join(format!("history.{now_ms}.quarantine"));
+        fs::hard_link(&path, &kept).context("preserving the failed record")?;
+        fs::remove_file(&path).context("quarantining the failed record")?;
+        crate::log::line(format!(
+            "record failed its seal ({verdict:?}); kept at {}",
+            kept.display()
+        ));
         self.state = verdict;
         self.history = History::new();
         self.history.incident_at_ms = now_ms;
         self.seq = 0;
         self.saved_at_ms = 0;
-        let path = self.dir.join(FILE);
-        if path.exists() {
-            let kept = self.dir.join(format!("history.{now_ms}.quarantine"));
-            if let Err(error) = fs::rename(&path, &kept) {
-                crate::log::line(format!("record quarantine failed: {error}"));
-            } else {
-                crate::log::line(format!(
-                    "record failed its seal ({verdict:?}); kept at {}",
-                    kept.display()
-                ));
-            }
-        }
+        Ok(())
     }
 
     pub fn disabled() -> Self {
@@ -176,20 +169,33 @@ impl Store {
     }
 
     pub fn save(&mut self, now_ms: u64) -> Result<()> {
+        if !self.enabled {
+            anyhow::bail!("record storage is disabled");
+        }
+        self.last_save_ms = now_ms;
+        let result = self.write_record(now_ms);
+        if result.is_err() {
+            self.state = RecordState::Unreadable;
+        }
+        result
+    }
+
+    fn write_record(&mut self, now_ms: u64) -> Result<()> {
         let record = serde_json::to_vec(&self.history).context("encoding the record")?;
-        let seq = self.seq + 1;
+        let seq = self
+            .seq
+            .checked_add(1)
+            .context("record sequence exhausted")?;
         let seal = Seal::make(&self.key, seq, now_ms, &record);
         let mut file = serde_json::to_vec(&seal).context("encoding the seal")?;
         file.push(b'\n');
         file.extend_from_slice(&record);
 
         let path = self.dir.join(FILE);
-        let temporary = self.dir.join("history.dat.tmp");
-        fs::write(&temporary, &file).context("writing the record")?;
-        fs::rename(&temporary, &path).context("replacing the record")?;
-        if self.secure {
-            settings::secure_record(&path).context("securing the record")?;
-        }
+        let secure = self
+            .secure
+            .then_some(settings::secure_record as fn(&Path) -> Result<()>);
+        settings::write_atomic(&path, &file, secure).context("writing the record")?;
 
         self.seq = seq;
         self.saved_at_ms = now_ms;
@@ -223,17 +229,30 @@ fn load_key(dir: &Path, secure: bool) -> Result<[u8; KEY_LEN]> {
             let mut key = [0u8; KEY_LEN];
             key.copy_from_slice(&bytes);
             if secure {
-                settings::secure_key(&path).ok();
+                settings::secure_key(&path).context("securing the record key")?;
             }
             Ok(key)
         }
         Ok(_) => Err(anyhow::anyhow!("key file has the wrong length")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for record in [dir.join(FILE), dir.join("history.dat.tmp")] {
+                match fs::symlink_metadata(record) {
+                    Ok(_) => anyhow::bail!("record key is missing; preserving existing history"),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("checking for existing history"),
+                }
+            }
             let key = random_key()?;
-            fs::write(&path, key).context("writing the record key")?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .context("creating the record key")?;
             if secure {
                 settings::secure_key(&path).context("securing the record key")?;
             }
+            file.write_all(&key).context("writing the record key")?;
+            file.sync_all().context("syncing the record key")?;
             Ok(key)
         }
         Err(error) => Err(error).context("reading the record key"),
@@ -374,5 +393,159 @@ mod tests {
         assert!(snapshot.history.is_empty());
         assert_eq!(snapshot.record.state, RecordState::Absent);
         assert_eq!(snapshot.record.seq, 0);
+    }
+
+    #[test]
+    fn persistence_missing_key_does_not_replace_history_with_a_new_chain() {
+        let dir = folder();
+        let mut store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fill(&mut store);
+        store.save(120_000).unwrap();
+        let before = fs::read(dir.join(FILE)).unwrap();
+        fs::remove_file(dir.join(KEY_FILE)).unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
+        assert!(!dir.join(KEY_FILE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_missing_key_preserves_staged_history() {
+        let dir = folder();
+        let staged = dir.join("history.dat.tmp");
+        fs::write(&staged, b"interrupted record").unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert_eq!(fs::read(staged).unwrap(), b"interrupted record");
+        assert!(!dir.join(KEY_FILE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_invalid_key_does_not_change_the_key_or_record() {
+        let dir = folder();
+        fs::write(dir.join(KEY_FILE), b"invalid key").unwrap();
+        fs::write(dir.join(FILE), b"original record").unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert_eq!(fs::read(dir.join(KEY_FILE)).unwrap(), b"invalid key");
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"original record");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_unreadable_history_does_not_open_a_writable_empty_store() {
+        let dir = folder();
+        let _store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fs::create_dir(dir.join(FILE)).unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert!(dir.join(FILE).is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failed_quarantine_keeps_the_source_and_refuses_to_open() {
+        let dir = folder();
+        let _store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fs::write(dir.join(FILE), b"damaged record").unwrap();
+        fs::create_dir(dir.join("history.200000.quarantine")).unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"damaged record");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_quarantine_collision_never_replaces_earlier_evidence() {
+        let dir = folder();
+        let _store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fs::write(dir.join(FILE), b"new damaged record").unwrap();
+        let kept = dir.join("history.200000.quarantine");
+        fs::write(&kept, b"earlier evidence").unwrap();
+
+        assert!(Store::open_in(dir.clone(), 200_000, false).is_err());
+        assert_eq!(fs::read(kept).unwrap(), b"earlier evidence");
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"new damaged record");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_existing_record_staging_is_not_overwritten() {
+        let dir = folder();
+        let mut store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fill(&mut store);
+        store.save(120_000).unwrap();
+        let before = fs::read(dir.join(FILE)).unwrap();
+        let staged = dir.join("history.dat.tmp");
+        fs::write(&staged, b"previous interrupted save").unwrap();
+        fill(&mut store);
+
+        assert!(store.save(200_000).is_err());
+        assert_eq!(fs::read(staged).unwrap(), b"previous interrupted save");
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
+        assert_eq!(store.status().seq, 1);
+        assert_eq!(store.status().saved_at_ms, 120_000);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failed_save_reports_unreadable_without_advancing_the_seal() {
+        let dir = folder();
+        let mut store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fill(&mut store);
+        store.save(120_000).unwrap();
+        fs::create_dir(dir.join("history.dat.tmp")).unwrap();
+        fill(&mut store);
+
+        assert!(store.save(200_000).is_err());
+        assert_eq!(store.status().state, RecordState::Unreadable);
+        assert_eq!(store.status().seq, 1);
+        assert_eq!(store.status().saved_at_ms, 120_000);
+        assert!(store.dirty);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_disabled_store_refuses_explicit_saves() {
+        let dir = folder();
+        let mut store = Store::disabled();
+        store.dir = dir.clone();
+
+        assert!(store.save(200_000).is_err());
+        assert!(!dir.join(FILE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_sequence_exhaustion_returns_an_error_without_losing_history() {
+        let dir = folder();
+        let mut store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fill(&mut store);
+        store.save(120_000).unwrap();
+        let before = fs::read(dir.join(FILE)).unwrap();
+        store.seq = u64::MAX;
+
+        assert!(store.save(200_000).is_err());
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_failed_periodic_saves_wait_before_retrying() {
+        let dir = folder();
+        let mut store = Store::open_in(dir.clone(), 1_000, false).unwrap();
+        fill(&mut store);
+        let staged = dir.join("history.dat.tmp");
+        fs::create_dir(&staged).unwrap();
+        store.maybe_save(1_000);
+        fs::remove_dir(&staged).unwrap();
+
+        store.maybe_save(2_000);
+        assert!(!dir.join(FILE).exists());
+        store.maybe_save(1_000 + SAVE_INTERVAL_MS);
+        assert_eq!(store.status().state, RecordState::Sealed);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

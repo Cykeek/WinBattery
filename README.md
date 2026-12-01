@@ -18,9 +18,16 @@ lower, reducing time spent at a high state of charge.
 - The window trusts a number only after the pipe's server is proved to be the
   LocalSystem service (server process id, then its token user SID); a second
   process answering on that name is refused with a sentence, not drawn.
+- All mutations pass through one serialized service worker. Policy, capabilities,
+  fresh telemetry and input values are checked before firmware calls. Dry runs
+  and Monitor only perform no firmware writes.
 - Every firmware write is verified with a read-back. Two mismatches, or sustained
   charging above the limit while inhibit is active, latch the service into a
-  degraded state: it stops enforcing and fails open to firmware control.
+  degraded state: it stops enforcing. Outside Monitor only, one automatic recovery
+  attempt requests Auto; a failed attempt is reported, never retried blindly.
+- Mutation replies separate completion, settings persistence, firmware acceptance
+  and read-back. A timeout means the outcome is unknown, not that nothing changed.
+  No automatic rollback follows a partial firmware operation.
 - The service's record of charging days is sealed with a key only the service can
   read; a record that does not match its seal is reported as an incident, never
   drawn as history.
@@ -54,6 +61,29 @@ Verified on an HP Laptop 15-fc0xxx (board 8B2F, BIOS F.25):
 - A raw value without the mode shift is a silent no-op, so read-back verification
   is mandatory.
 
+The built-in writable profile requires that manufacturer, model, board and BIOS
+version, plus a valid protocol probe. Detection alone never enables writing.
+Other hardware remains observable as unsupported; no speculative vendor fallback
+is used. Optional BIOS inventory failure does not disable verified charging control.
+
+### BIOS settings
+
+The service inventories `root\HP\InstrumentedBIOS:HP_BIOSEnumeration` and uses
+`HP_BIOSSettingInterface.SetBIOSSetting` only for enumerated settings whose fresh
+metadata permits editing. Clients send setting IDs, expected current values and
+enumerated choices; raw WMI paths and method names are never accepted from clients.
+
+Unknown protection metadata, set or unreadable BIOS passwords, physical-presence
+requirements, prerequisites, hidden or read-only settings deny edits. LocalSystem
+does not bypass firmware authentication. Accepted changes require matching fresh
+read-back; settings requiring a reboot can remain unconfirmed. There is no retry.
+
+Recommendations require setting-specific applicability, rationale and evidence.
+Without those, Settings displays **No verified recommendation**. This build has
+no verified setting recommendations. Current-machine BIOS editability and live
+write/read-back remain unverified; implementation tests do not establish hardware
+support for a particular BIOS setting.
+
 ## Build
 
 Requirements:
@@ -75,12 +105,12 @@ the executable's file name.
 
 ## Service
 
-The service runs as LocalSystem because the HP WMI interface is privileged, and it
-is installed by the app rather than by hand. From an elevated terminal:
+The service runs as LocalSystem because the HP WMI interface is privileged. Launch
+the app to stage, install and start it. CLI installation and console service mode
+are disabled to avoid unsafe image paths and a second firmware writer.
+From an elevated terminal:
 
 ```powershell
-.\target\release\winbattery-service.exe --install   # same registration the app performs
-sc.exe start WinBattery
 .\target\release\winbattery-service.exe --client status
 .\target\release\winbattery-service.exe --uninstall
 ```
@@ -90,13 +120,15 @@ sc.exe start WinBattery
 Because the service writes firmware as LocalSystem, its named pipe is the security
 boundary:
 
-- The pipe DACL grants SYSTEM and the active console session user only. Other
-  accounts are refused by the OS, and remote pipe clients are rejected.
+- The pipe DACL grants SYSTEM and the active console session user. If that user
+  cannot be resolved, it falls back to SYSTEM and Administrators. Remote pipe
+  clients are rejected.
 - `C:\ProgramData\WinBattery` is created with a protected DACL: SYSTEM and
   Administrators full control, Users read-only. Standard users cannot edit the
   settings the service loads.
-- The record (`history.dat`) and its key are readable only through the service; a
-  tampered record is refused, not repaired.
+- Users can read, never write, `history.dat`; its key is service-only. A record
+  failing its seal is kept aside before a new chain starts. Unreadable files or
+  missing keys never silently replace existing history.
 - Diagnostics are written to that directory. The client never supplies a path, so
   a pipe request cannot aim a LocalSystem write at a file of its choosing.
 
@@ -108,9 +140,10 @@ boundary:
 
 - Home shows the live charge, the band in force, the measured charge rate (held,
   charging or discharging) and the daily history the service recorded.
-- Charge limit presets: 60, 70, 80, 85, 90, 100; stop and resume are shown as the
+- Charge limits: 80–95%; stop and resume are shown as the
   band actually enforced.
-- Settings shows service state, BIOS features, diagnostics export and the firmware
+- Settings shows service state, BIOS features and service-owned enumerated BIOS
+  controls, diagnostics export and the firmware
   auto-restore action, plus the window's close behaviour.
 - The window uses a DWM Mica backdrop, system light/dark appearance, Fluent
   surfaces, a custom titlebar and a tray icon drawn at runtime.
@@ -129,11 +162,15 @@ The service log is at `C:\ProgramData\WinBattery\service.log`.
 
 ## Current scope
 
-- HP provider only. Lenovo, Dell and Asus adapters are not implemented.
+- One verified HP charging profile. Lenovo, Dell and Asus adapters are not implemented.
 - The service enforces a binary inhibit/auto switch plus a software band. It does
   not set a firmware percentage.
-- Adaptive Battery Extender is detected and monitored; the app never writes BIOS
-  settings. Automatic mode defers to it, Always enforces anyway, and Monitor only
-  reports.
+- Adaptive Battery Extender is detected and monitored. Automatic and Always enforce
+  the selected charge band; Monitor only reports. Choosing Use BIOS persists
+  Monitor only across restarts. Restore persists Monitor only before its explicitly
+  authorized one-shot Auto request; partial completion remains visible.
+- IPC protocol 3 requires matching app/service binaries. CLI `--apply` requests the
+  running LocalSystem service; it never creates a second firmware writer. Read-only
+  console observation does not open the production history store.
 - No MSI or packaged installer: the app's first launch is the install, and
   `--uninstall` removes the service. There is no auto-update channel.

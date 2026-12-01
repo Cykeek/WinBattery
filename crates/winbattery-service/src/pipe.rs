@@ -41,28 +41,32 @@ const MAX_FRAME: usize = 1024 * 1024;
 /// Upper bound on simultaneous connections; a client that stalls still costs
 /// a slot, but not an unbounded number of them.
 const MAX_CONNECTIONS: usize = 8;
+const MAX_PIPE_INSTANCES: usize = MAX_CONNECTIONS + 1;
+const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A client that connects and then sends nothing is dropped after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn serve(commands: mpsc::Sender<Command>) -> io::Result<()> {
-    let acl = create_pipe_acl();
-
+pub async fn serve(
+    prepared: (NamedPipeServer, String),
+    commands: mpsc::SyncSender<Command>,
+) -> io::Result<()> {
+    let (mut server, acl) = prepared;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut server = create_pipe(&acl)?;
     loop {
         server.connect().await?;
         let connected = server;
-        server = create_pipe(&acl)?;
 
         let permit = match slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 // At capacity: refuse this client instead of spawning more work.
                 drop(connected);
+                server = create_pipe(&acl)?;
                 continue;
             }
         };
+        server = create_pipe(&acl)?;
 
         let commands = commands.clone();
         tokio::spawn(async move {
@@ -88,6 +92,11 @@ pub(crate) fn create_pipe_acl() -> String {
     })
 }
 
+pub(crate) fn bind() -> io::Result<(NamedPipeServer, String)> {
+    let acl = create_pipe_acl();
+    bind_named(PIPE_NAME, &acl)
+}
+
 fn owner_sddl() -> Result<String, String> {
     let user = console_user()?;
     let sid = account_sid(&user)?;
@@ -101,14 +110,22 @@ fn console_user() -> Result<String, String> {
         let mut bytes = 0u32;
         WTSQuerySessionInformationW(None, session, WTSUserName, &mut buffer, &mut bytes)
             .map_err(|error| format!("WTSQuerySessionInformation: {error}"))?;
+        let _allocation = WtsAllocation(buffer);
         let name = buffer
             .to_string()
             .map_err(|error| format!("session user: {error}"))?;
-        let _ = LocalFree(Some(HLOCAL(buffer.0 as *mut c_void)));
         if name.trim().is_empty() {
             return Err("active console session has no user".to_string());
         }
         Ok(name)
+    }
+}
+
+struct WtsAllocation(windows::core::PWSTR);
+
+impl Drop for WtsAllocation {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::System::RemoteDesktop::WTSFreeMemory(self.0.0 as *mut c_void) }
     }
 }
 
@@ -151,6 +168,15 @@ fn account_sid(account: &str) -> Result<String, String> {
 }
 
 pub(crate) fn create_pipe(sddl: &str) -> io::Result<NamedPipeServer> {
+    create_pipe_named(sddl, PIPE_NAME)
+}
+
+fn bind_named(pipe_name: &str, acl: &str) -> io::Result<(NamedPipeServer, String)> {
+    let server = create_pipe_named(acl, pipe_name)?;
+    Ok((server, acl.to_string()))
+}
+
+fn create_pipe_named(sddl: &str, pipe_name: &str) -> io::Result<NamedPipeServer> {
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -168,14 +194,14 @@ pub(crate) fn create_pipe(sddl: &str) -> io::Result<NamedPipeServer> {
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: false.into(),
     };
-    let name_wide: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name_wide.as_ptr()),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            MAX_CONNECTIONS as u32,
+            MAX_PIPE_INSTANCES as u32,
             64 * 1024,
             64 * 1024,
             0,
@@ -199,11 +225,19 @@ pub(crate) fn create_pipe(sddl: &str) -> io::Result<NamedPipeServer> {
 }
 
 async fn handle_connection(
+    pipe: NamedPipeServer,
+    commands: mpsc::SyncSender<Command>,
+) -> io::Result<()> {
+    handle_connection_with_read_timeout(pipe, commands, READ_TIMEOUT).await
+}
+
+async fn handle_connection_with_read_timeout(
     mut pipe: NamedPipeServer,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::SyncSender<Command>,
+    read_timeout: Duration,
 ) -> io::Result<()> {
     let mut length = [0u8; 4];
-    tokio::time::timeout(READ_TIMEOUT, pipe.read_exact(&mut length))
+    tokio::time::timeout(read_timeout, pipe.read_exact(&mut length))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request header timed out"))??;
 
@@ -216,7 +250,7 @@ async fn handle_connection(
     }
 
     let mut body = vec![0u8; length];
-    tokio::time::timeout(READ_TIMEOUT, pipe.read_exact(&mut body))
+    tokio::time::timeout(read_timeout, pipe.read_exact(&mut body))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request body timed out"))??;
 
@@ -237,7 +271,7 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn dispatch(request: Request, commands: &mpsc::Sender<Command>) -> Response {
+async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Response {
     let (reply, response) = oneshot::channel();
     let command = match request {
         Request::Ping => return Response::Pong,
@@ -247,19 +281,232 @@ async fn dispatch(request: Request, commands: &mpsc::Sender<Command>) -> Respons
         Request::SetPolicy { policy } => Command::SetPolicy { policy, reply },
         Request::ResolveConflict { resolution } => Command::Resolve { resolution, reply },
         Request::RestoreAuto => Command::RestoreAuto { reply },
+        Request::ApplyOnce => Command::ApplyOnce { reply },
+        Request::SetBiosSetting {
+            id,
+            expected_current,
+            value,
+        } => Command::SetBiosSetting {
+            id,
+            expected_current,
+            value,
+            reply,
+        },
         Request::ExportDiagnostics => Command::Export { reply },
     };
 
-    if let Err(error) = commands.send(command) {
-        return Response::Error {
-            message: format!("service worker is unavailable: {error}"),
-        };
+    match commands.try_send(command) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            return Response::Error {
+                message: "service worker queue is full".to_string(),
+            };
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            return Response::Error {
+                message: "service worker is unavailable".to_string(),
+            };
+        }
     }
 
-    match response.await {
-        Ok(response) => response,
-        Err(error) => Response::Error {
+    match tokio::time::timeout(WORKER_REPLY_TIMEOUT, response).await {
+        Ok(Ok(response)) => response,
+        Err(_) => Response::Error {
+            message: "service worker response timed out".to_string(),
+        },
+        Ok(Err(error)) => Response::Error {
             message: format!("service worker dropped the request: {error}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    static TEST_PIPE_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn test_pipe_name() -> String {
+        let id = TEST_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+        format!(r"\\.\pipe\WinBattery-test-{}-{id}", std::process::id())
+    }
+
+    async fn connected_test_pipe() -> io::Result<(NamedPipeServer, NamedPipeClient)> {
+        let pipe_name = test_pipe_name();
+        let server = create_pipe_named("D:(A;;GA;;;WD)", &pipe_name)?;
+        let client = ClientOptions::new().open(&pipe_name)?;
+        server.connect().await?;
+        Ok((server, client))
+    }
+
+    #[tokio::test]
+    async fn listener_allows_eight_handlers_and_a_replacement_listener() -> io::Result<()> {
+        let pipe_name = test_pipe_name();
+        let sddl = "D:(A;;GA;;;WD)";
+        let mut listener = create_pipe_named(sddl, &pipe_name)?;
+        let mut clients = Vec::with_capacity(MAX_CONNECTIONS);
+        let mut handlers = Vec::with_capacity(MAX_CONNECTIONS);
+
+        for _ in 0..MAX_CONNECTIONS {
+            let client = ClientOptions::new().open(&pipe_name)?;
+            listener.connect().await?;
+            let connected = listener;
+            clients.push(client);
+            listener = create_pipe_named(sddl, &pipe_name)?;
+            handlers.push(connected);
+        }
+
+        assert_eq!(handlers.len(), MAX_CONNECTIONS);
+        drop(listener);
+        drop(handlers);
+        drop(clients);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_a_private_pipe_when_all_instances_are_reserved() -> io::Result<()> {
+        let pipe_name = test_pipe_name();
+        let mut instances = Vec::with_capacity(MAX_PIPE_INSTANCES);
+        for _ in 0..MAX_PIPE_INSTANCES {
+            instances.push(create_pipe_named("D:(A;;GA;;;WD)", &pipe_name)?);
+        }
+
+        assert!(bind_named(&pipe_name, "D:(A;;GA;;;WD)").is_err());
+        drop(instances);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_frames_are_rejected_before_worker_dispatch() -> io::Result<()> {
+        let cases = [
+            (0u32.to_le_bytes().to_vec(), io::ErrorKind::InvalidData),
+            (
+                (MAX_FRAME as u32 + 1).to_le_bytes().to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            {
+                let mut frame = 1u32.to_le_bytes().to_vec();
+                frame.push(b'{');
+                (frame, io::ErrorKind::InvalidData)
+            },
+            {
+                let mut frame = 3u32.to_le_bytes().to_vec();
+                frame.extend_from_slice(b"{}");
+                (frame, io::ErrorKind::UnexpectedEof)
+            },
+        ];
+
+        for (frame, expected_kind) in cases {
+            let (server, mut client) = connected_test_pipe().await?;
+            let (commands, receiver) = mpsc::sync_channel(1);
+            let probe = commands.clone();
+            let task = tokio::spawn(handle_connection(server, commands));
+            client.write_all(&frame).await?;
+            drop(client);
+
+            let error = task.await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), expected_kind);
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            drop(probe);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_read_is_bounded_before_worker_dispatch() -> io::Result<()> {
+        let (server, _client) = connected_test_pipe().await?;
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let probe = commands.clone();
+        let task = tokio::spawn(handle_connection_with_read_timeout(
+            server,
+            commands,
+            Duration::from_millis(20),
+        ));
+
+        let error = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stalled read exceeded test bound")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        drop(probe);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_once_dispatches_to_the_worker() {
+        let (commands, receiver) = mpsc::sync_channel(16);
+        let request = tokio::spawn(async move { dispatch(Request::ApplyOnce, &commands).await });
+        let command = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
+            .await
+            .unwrap();
+        match command {
+            Command::ApplyOnce { reply } => {
+                let _ = reply.send(Response::Ok);
+            }
+            _ => panic!("expected apply-once command"),
+        }
+        assert!(matches!(request.await.unwrap(), Response::Ok));
+    }
+
+    #[tokio::test]
+    async fn bios_setting_dispatch_preserves_compare_and_set_values() {
+        let (commands, receiver) = mpsc::sync_channel(16);
+        let response = tokio::spawn(async move {
+            dispatch(
+                Request::SetBiosSetting {
+                    id: "battery-care".into(),
+                    expected_current: "Enable".into(),
+                    value: "Disable".into(),
+                },
+                &commands,
+            )
+            .await
+        });
+        let command = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
+            .await
+            .unwrap();
+        match command {
+            Command::SetBiosSetting {
+                id,
+                expected_current,
+                value,
+                reply,
+            } => {
+                assert_eq!(id, "battery-care");
+                assert_eq!(expected_current, "Enable");
+                assert_eq!(value, "Disable");
+                let _ = reply.send(Response::Ok);
+            }
+            _ => panic!("expected BIOS setting command"),
+        }
+        assert!(matches!(response.await.unwrap(), Response::Ok));
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_full_and_disconnected_worker_queue() {
+        let (commands, _receiver) = mpsc::sync_channel(1);
+        commands.send(Command::Shutdown).unwrap();
+        assert!(matches!(
+            dispatch(Request::ApplyOnce, &commands).await,
+            Response::Error { message } if message == "service worker queue is full"
+        ));
+
+        let (commands, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        assert!(matches!(
+            dispatch(Request::ApplyOnce, &commands).await,
+            Response::Error { message } if message == "service worker is unavailable"
+        ));
     }
 }

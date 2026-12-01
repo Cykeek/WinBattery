@@ -1,15 +1,20 @@
 use std::io::{Read, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
-use winbattery_core::ipc::{PIPE_NAME, Request, Response};
+use winbattery_core::ipc::{PIPE_NAME, PROTOCOL_VERSION, Request, Response};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
     CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     WinLocalSystemSid,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, OpenProcessToken, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_TERMINATE,
 };
 
 /// Test seam: BG_PIPE names a pipe that is not there, so the offline screen can
@@ -22,7 +27,16 @@ fn pipe_path() -> String {
 /// for the service in captures. The narrowest seam that lets the rest of the
 /// window be photographed without LocalSystem.
 fn trusts_any_server() -> bool {
+    private_capture()
+}
+
+pub(crate) fn private_capture() -> bool {
     std::env::var_os("BG_TRUST_PIPE").is_some()
+        && std::env::var_os("BG_INSTANCE").is_some()
+        && std::env::var_os("BG_SKIP_ELEVATION").is_some()
+        && std::env::var("BG_PIPE")
+            .map(|path| path.starts_with(r"\\.\pipe\") && !path.eq_ignore_ascii_case(PIPE_NAME))
+            .unwrap_or(false)
 }
 
 /// The LocalSystem SID, asked from Windows rather than written out by hand.
@@ -125,13 +139,136 @@ pub fn request(request: &Request) -> Result<Response, String> {
         }
     }
 
+    let timeout = if is_mutation(request) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(3)
+    };
+    exchange_with_deadline(&mut pipe, request, timeout)
+}
+
+pub(crate) fn is_mutation(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::SetBand { .. }
+            | Request::SetPolicy { .. }
+            | Request::ResolveConflict { .. }
+            | Request::RestoreAuto
+            | Request::ApplyOnce
+            | Request::SetBiosSetting { .. }
+    )
+}
+
+pub(crate) fn require_protocol(version: u32) -> Result<(), String> {
+    if version == PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unsupported service protocol {version}; this app requires {PROTOCOL_VERSION}. Controls are disabled. Update the service and refresh."
+        ))
+    }
+}
+
+struct Watchdog {
+    done: mpsc::Sender<()>,
+    expired: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn new(timeout: Duration) -> Result<Self, String> {
+        let thread = unsafe { OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId()) }
+            .map_err(|error| format!("Could not bound the service request ({error})"))?;
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
+        let (done, receiver) = mpsc::channel();
+        let expired = Arc::new(AtomicBool::new(false));
+        let deadline = expired.clone();
+        let worker = std::thread::Builder::new()
+            .name("pipe-deadline".into())
+            .spawn(move || {
+                if receiver.recv_timeout(timeout) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+                deadline.store(true, Ordering::Release);
+                loop {
+                    let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
+                    if receiver.recv_timeout(Duration::from_millis(10))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("Could not start the service deadline ({error})"))?;
+        Ok(Self {
+            done,
+            expired,
+            worker: Some(worker),
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.expired.load(Ordering::Acquire) {
+            Err("The service request timed out.".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let _ = self.done.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn exchange_with_deadline(
+    pipe: &mut std::fs::File,
+    request: &Request,
+    timeout: Duration,
+) -> Result<Response, String> {
+    let watchdog = Watchdog::new(timeout)?;
+    let result = exchange(pipe, request, &watchdog);
+    let expired = watchdog.expired.load(Ordering::Acquire);
+    drop(watchdog);
+    if expired {
+        return Err(if is_mutation(request) {
+            "Outcome unknown: the service request timed out. The change may have been applied. Refresh before deciding what to do; do not retry automatically.".into()
+        } else {
+            "The service did not answer before the request deadline.".into()
+        });
+    }
+    result.map_err(|error| {
+        if is_mutation(request) {
+            format!("Outcome unknown: {error}. The change may have been applied. Refresh before deciding what to do; do not retry automatically.")
+        } else {
+            error
+        }
+    })
+}
+
+fn exchange(
+    pipe: &mut std::fs::File,
+    request: &Request,
+    watchdog: &Watchdog,
+) -> Result<Response, String> {
     let body = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    if body.is_empty() || body.len() > 1024 * 1024 {
+        return Err("invalid request size".into());
+    }
+    watchdog.check()?;
     pipe.write_all(&(body.len() as u32).to_le_bytes())
         .map_err(|error| error.to_string())?;
+    watchdog.check()?;
     pipe.write_all(&body).map_err(|error| error.to_string())?;
+    watchdog.check()?;
     pipe.flush().map_err(|error| error.to_string())?;
 
     let mut length = [0u8; 4];
+    watchdog.check()?;
     pipe.read_exact(&mut length)
         .map_err(|error| error.to_string())?;
     let length = u32::from_le_bytes(length) as usize;
@@ -140,13 +277,14 @@ pub fn request(request: &Request) -> Result<Response, String> {
     }
 
     let mut response = vec![0u8; length];
+    watchdog.check()?;
     pipe.read_exact(&mut response)
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&response).map_err(|error| error.to_string())
 }
 #[cfg(test)]
 mod tests {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -219,6 +357,57 @@ mod tests {
         // subauthority 18 (little-endian).
         let expected = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
         assert_eq!(system_sid().expect("the LocalSystem SID"), expected);
+    }
+
+    #[test]
+    fn stalled_private_pipe_times_out_without_retrying_mutation() {
+        let (server, mut client) = own_pipe();
+        let _server = unsafe { std::fs::File::from_raw_handle(server.0) };
+        let started = std::time::Instant::now();
+        let error = exchange_with_deadline(
+            &mut client,
+            &Request::SetBiosSetting {
+                id: "private-test".into(),
+                expected_current: "A".into(),
+                value: "B".into(),
+            },
+            std::time::Duration::from_millis(30),
+        )
+        .expect_err("stalled private pipe must time out");
+        assert!(error.contains("Outcome unknown"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn completed_private_pipe_drops_watchdog_without_waiting_for_deadline() {
+        let (server, mut client) = own_pipe();
+        let mut server = unsafe { std::fs::File::from_raw_handle(server.0) };
+        let body = br#"{"type":"pong"}"#;
+        server
+            .write_all(&(body.len() as u32).to_le_bytes())
+            .unwrap();
+        server.write_all(body).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            exchange_with_deadline(
+                &mut client,
+                &Request::Ping,
+                std::time::Duration::from_secs(10)
+            ),
+            Ok(Response::Pong)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unsupported_protocol_is_rejected_before_status_can_enable_writes() {
+        assert!(require_protocol(PROTOCOL_VERSION).is_ok());
+        assert!(
+            require_protocol(PROTOCOL_VERSION - 1)
+                .unwrap_err()
+                .contains("Controls are disabled")
+        );
+        assert!(require_protocol(PROTOCOL_VERSION + 1).is_err());
     }
 
     #[test]

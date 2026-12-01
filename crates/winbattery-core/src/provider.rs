@@ -19,12 +19,19 @@ pub struct Capabilities {
 pub trait ChargeControl {
     fn probe(&mut self) -> Result<Capabilities, ProviderError>;
     fn read(&mut self) -> Result<ChargeState, ProviderError>;
-    /// Ask the firmware for `mode` and report the mode it is actually in
-    /// afterwards. A firmware that acknowledges but does not change is
-    /// reported as a mismatch by the caller, not as an error here — the
-    /// conflict tracker needs to see it to latch into `Degraded`.
-    fn write_mode(&mut self, mode: ChargeMode) -> Result<ChargeMode, ProviderError>;
+    /// Submit a mode; the serialized service independently verifies read-back.
+    fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError>;
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError>;
+    fn write_bios_setting(
+        &mut self,
+        _id: &str,
+        _expected_current: &str,
+        _value: &str,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::Unavailable(
+            "BIOS editing is not supported by this provider".into(),
+        ))
+    }
 }
 
 #[derive(Debug, Error)]

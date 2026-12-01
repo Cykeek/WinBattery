@@ -31,6 +31,13 @@ const CHARGE_LIMIT_NAMES: &[&str] = &[
     "battery charge",
 ];
 
+/// Whether a setting belongs to a recognized battery-related BIOS family.
+pub fn is_battery_related(name: &str) -> bool {
+    let name = normalize(name);
+    let base = name.strip_suffix(" status").unwrap_or(&name);
+    CHARGE_LIMIT_NAMES.contains(&base) || name == "battery remaining time"
+}
+
 pub fn normalize(name: &str) -> String {
     name.trim()
         .to_ascii_lowercase()
@@ -156,6 +163,7 @@ mod tests {
             read_only,
             security_level: 0,
             display_in_ui: true,
+            edit_block_reason: None,
         }
     }
 
@@ -167,6 +175,7 @@ mod tests {
             bios_version: "F.25".to_string(),
             settings,
             captured_at_ms: 0,
+            edit_block_reason: None,
         }
     }
 

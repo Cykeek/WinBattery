@@ -7,9 +7,11 @@ compile_error!(
     "WinBattery targets Windows only: the window, tray and service protocol are Windows-native."
 );
 
+mod bios_controls;
 mod bootstrap;
 mod client;
 mod prefs;
+mod reply_order;
 mod single;
 mod tray;
 mod tray_icon;
@@ -30,7 +32,7 @@ use prefs::ExitBehavior;
 use winbattery_core::charge::ChargeMode;
 use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
 use winbattery_core::conflict::{ConflictResolution, ConflictState, DegradedReason};
-use winbattery_core::ipc::{RecordState, Request, Response, StatusSnapshot};
+use winbattery_core::ipc::{MutationOutcome, RecordState, Request, Response, StatusSnapshot};
 use winbattery_core::policy::{BiosPolicy, EffectiveMode};
 use winbattery_core::rate::RateSeries;
 
@@ -137,6 +139,9 @@ struct WinBattery {
     status: Option<StatusSnapshot>,
     error: Option<String>,
     notice: Option<String>,
+    replies: reply_order::ReplyOrder,
+    mutation: Option<MutationOutcome>,
+    bios_edit: Option<bios_controls::PendingEdit>,
     /// True while a request is in flight; controls are disabled meanwhile so a
     /// slow service cannot queue up work behind a repeated click.
     busy: bool,
@@ -173,6 +178,9 @@ impl WinBattery {
             status: None,
             error: None,
             notice: None,
+            replies: reply_order::ReplyOrder::default(),
+            mutation: None,
+            bios_edit: None,
             busy: true,
             startup: Startup::Starting,
             // Capture-only seam: the confirm strip only exists after a click,
@@ -203,32 +211,86 @@ impl WinBattery {
         app
     }
 
-    fn apply(&mut self, result: Result<Response, String>) {
+    fn apply_status(&mut self, result: Result<Response, String>) {
         match result {
             Ok(Response::Status(status)) => {
+                if let Err(error) = client::require_protocol(status.protocol_version) {
+                    self.status = None;
+                    self.error = Some(error);
+                    return;
+                }
                 self.status = Some(status);
-                self.error = None;
-            }
-            Ok(Response::Exported { path }) => {
-                self.notice = Some(format!("Diagnostics exported to {path}"));
                 self.error = None;
             }
             Ok(Response::Error { message }) => {
                 self.error = Some(message);
+                self.status = None;
             }
-            Ok(Response::Ok) | Ok(Response::Pong) | Ok(Response::Diagnostics(_)) => {
-                self.error = None;
+            Ok(_) => {
+                self.error = Some("The service returned no status snapshot.".into());
+                self.status = None;
             }
             Err(error) => {
                 self.error = Some(error);
+                self.status = None;
             }
         }
+    }
+
+    fn apply_action(&mut self, epoch: u64, result: Result<Response, String>, mutating: bool) {
+        let error = match result {
+            Ok(Response::Mutation(outcome)) => {
+                let error = bios_controls::mutation_error(&outcome);
+                self.mutation = Some(outcome);
+                error
+            }
+            Ok(Response::Error { message }) => Some(message),
+            Ok(_) if mutating => {
+                let message = "Outcome unknown: the service returned no mutation details. Refresh before deciding what to do; do not retry automatically.".to_string();
+                self.mutation = Some(bios_controls::unknown_outcome(message.clone()));
+                Some(message)
+            }
+            Err(error) => {
+                if mutating {
+                    self.mutation = Some(bios_controls::unknown_outcome(error.clone()));
+                }
+                Some(error)
+            }
+            Ok(Response::Exported { path }) => {
+                self.notice = Some(format!("Diagnostics exported to {path}"));
+                None
+            }
+            Ok(Response::Status(status)) => {
+                self.status = Some(status);
+                self.error = None;
+                None
+            }
+            Ok(_) => None,
+        };
+        self.replies.finish_action(epoch, error);
     }
 
     /// Run `request` on the background executor, hand the result back on the UI
     /// thread, then refresh. The pipe is blocking, so calling it inline would
     /// freeze the window whenever the service is slow.
     fn dispatch(&mut self, request: Request, cx: &mut Context<Self>, then_refresh: bool) {
+        if self.busy {
+            return;
+        }
+        let mutating = client::is_mutation(&request);
+        if mutating
+            && !self
+                .status
+                .as_ref()
+                .is_some_and(|status| client::require_protocol(status.protocol_version).is_ok())
+        {
+            self.replies.action_error =
+                Some("No compatible service status. Refresh before changing settings.".into());
+            cx.notify();
+            return;
+        }
+        let epoch = self.replies.begin();
+        self.notice = None;
         self.busy = true;
         cx.notify();
 
@@ -238,28 +300,19 @@ impl WinBattery {
                 .spawn(async move { client::request(&request) })
                 .await;
 
-            if this
+            let accepted = this
                 .update(cx, |this, cx| {
-                    match result {
-                        Ok(Response::Error { message }) => {
-                            this.error = Some(message);
-                            this.notice = None;
-                        }
-                        Ok(response) => this.apply(Ok(response)),
-                        Err(error) => {
-                            this.error = Some(error);
-                            this.notice = None;
-                        }
+                    if !this.replies.accepts(epoch) {
+                        return false;
                     }
+                    this.apply_action(epoch, result, mutating);
                     this.busy = false;
                     cx.notify();
+                    true
                 })
-                .is_err()
-            {
-                return;
-            }
+                .unwrap_or(false);
 
-            if then_refresh {
+            if accepted && then_refresh {
                 let _ = this.update(cx, |this, cx| this.refresh(cx));
             }
         })
@@ -267,6 +320,7 @@ impl WinBattery {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.replies.begin();
         self.busy = true;
         cx.notify();
 
@@ -277,7 +331,10 @@ impl WinBattery {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.apply(result);
+                if !this.replies.accepts(epoch) {
+                    return;
+                }
+                this.apply_status(result);
                 this.busy = false;
                 cx.notify();
             });
@@ -324,11 +381,32 @@ impl WinBattery {
         self.send(Request::SetPolicy { policy }, cx);
     }
 
+    fn retry_firmware(&mut self, cx: &mut Context<Self>) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(bios_controls::retry_available)
+        {
+            self.send(
+                Request::ResolveConflict {
+                    resolution: ConflictResolution::Retry,
+                },
+                cx,
+            );
+        }
+    }
+
     fn resolve(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
         self.send(Request::ResolveConflict { resolution }, cx);
     }
 
     fn restore(&mut self, cx: &mut Context<Self>) {
+        if self.busy
+            || self.startup != Startup::Ready
+            || bios_controls::restore_block(self.status.as_ref()).is_some()
+        {
+            return;
+        }
         self.send(Request::RestoreAuto, cx);
     }
 
@@ -348,6 +426,11 @@ impl WinBattery {
     /// window what actually happened. The window must never claim a state the
     /// service has not reached.
     fn ensure_service(&mut self, cx: &mut Context<Self>) {
+        if client::private_capture() {
+            self.startup = Startup::Ready;
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -372,16 +455,20 @@ impl WinBattery {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
+                let epoch =
+                    match this.update(cx, |this, _| (!this.busy).then(|| this.replies.begin())) {
+                        Ok(Some(epoch)) => epoch,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    };
                 let result = cx
                     .background_executor()
                     .spawn(async { client::request(&Request::GetStatus) })
                     .await;
                 if this
                     .update(cx, |this, cx| {
-                        // A poll must not overwrite the result of an action the
-                        // user just triggered.
-                        if !this.busy {
-                            this.apply(result);
+                        if this.replies.accepts(epoch) {
+                            this.apply_status(result);
                             cx.notify();
                         }
                     })
@@ -536,7 +623,13 @@ impl WinBattery {
                 .gap(px(m.gap))
                 .w_full()
                 .child(page_title("Home", "Battery charge control", p))
-                .child(self.offline(p, cx));
+                .child(self.offline(p, cx))
+                .when_some(self.replies.action_error.clone(), |this, error| {
+                    this.child(txt(error, 11, p.danger))
+                })
+                .when_some(self.mutation.as_ref(), |this, outcome| {
+                    this.child(bios_controls::outcome_card(outcome, p))
+                });
         };
 
         let mut content = div()
@@ -553,6 +646,14 @@ impl WinBattery {
         if let Some(banner) = conflict_banner(status, self.busy, p, cx) {
             content = content.child(banner);
         }
+
+        content = content
+            .when_some(self.replies.action_error.clone(), |this, error| {
+                this.child(txt(error, 11, p.danger))
+            })
+            .when_some(self.mutation.as_ref(), |this, outcome| {
+                this.child(bios_controls::outcome_card(outcome, p))
+            });
 
         content
             .child(hero(status, p, m.display))
@@ -682,11 +783,24 @@ impl WinBattery {
                         ))
                         .child(status_row(
                             "Effective",
-                            effective_name(status.effective).to_string(),
+                            effective_name(status).to_string(),
                             p,
                         ))
                         .when_some(status.last_error.clone(), |this, error| {
                             this.child(status_row("Last error", error, p))
+                        })
+                        .when_some(bios_controls::pending_write_reason(status), |this, reason| {
+                            this.child(txt(reason, 11, p.danger))
+                        })
+                        .when(bios_controls::retry_available(status), |this| {
+                            this.child(txt(
+                                "Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.",
+                                11,
+                                p.warning,
+                            ))
+                            .child(secondary_button("Retry pending writes", p, cx, self.busy, |this, cx| {
+                                this.retry_firmware(cx)
+                            }))
                         }),
                 ),
             );
@@ -714,6 +828,17 @@ impl WinBattery {
                         .when(status.state.is_none(), |this| {
                             this.child(txt("No reading yet.", 11, p.muted))
                         })
+                        .when(
+                            !status.reading_is_current(winbattery_core::now_ms())
+                                && status.state.is_some(),
+                            |this| {
+                                this.child(txt(
+                                    "Last reading only; current battery state is unavailable.",
+                                    11,
+                                    p.warning,
+                                ))
+                            },
+                        )
                         .when(status.state.is_some(), |this| {
                             this.child(status_row("Adapter", adapter_text.to_string(), p))
                                 .child(status_row("Firmware bit", bit_text.to_string(), p))
@@ -732,45 +857,23 @@ impl WinBattery {
                                 })
                         })
                         .child(txt(
-                            "Read-only: the service wrote the firmware and read it back. This card never writes.",
+                            "Reported measurements only. This card never writes firmware.",
                             11,
                             p.muted,
                         )),
                 ),
             );
 
-            cards.push(
-                card(p).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(txt("BIOS features", 14, p.text).font_weight(FontWeight::MEDIUM))
-                        .when(status.bios_features.is_empty(), |this| {
-                            this.child(txt(
-                                "No charge-related BIOS features detected.",
-                                11,
-                                p.muted,
-                            ))
-                        })
-                        .children(status.bios_features.iter().map(|feature| {
-                            status_row(
-                                feature.name.clone(),
-                                format!(
-                                    "{} · {}",
-                                    feature.current,
-                                    feature
-                                        .status
-                                        .clone()
-                                        .unwrap_or_else(|| "no status".to_string())
-                                ),
-                                p,
-                            )
-                        })),
-                ),
-            );
+            cards.push(bios_controls::controls_card(self, status, p, cx));
         }
 
+        if let Some(outcome) = &self.mutation {
+            cards.push(bios_controls::outcome_card(outcome, p));
+        }
+
+        let restore_block = bios_controls::restore_block(self.status.as_ref());
+        let restore_disabled =
+            self.busy || self.startup != Startup::Ready || restore_block.is_some();
         cards.push(
             card(p).child(
                 div()
@@ -800,7 +903,7 @@ impl WinBattery {
                                     "Restore firmware auto",
                                     p,
                                     cx,
-                                    self.busy,
+                                    restore_disabled,
                                     |this, cx| {
                                         this.confirm_restore = true;
                                         cx.notify();
@@ -821,16 +924,28 @@ impl WinBattery {
                                     this.confirm_restore = false;
                                     cx.notify();
                                 }))
-                                .child(danger_button("Restore", p, cx, self.busy, |this, cx| {
-                                    this.confirm_restore = false;
-                                    this.restore(cx);
-                                })),
+                                .child(danger_button(
+                                    "Restore",
+                                    p,
+                                    cx,
+                                    restore_disabled,
+                                    |this, cx| {
+                                        this.confirm_restore = false;
+                                        this.restore(cx);
+                                    },
+                                )),
                         )
+                    })
+                    .when_some(restore_block, |this, reason| {
+                        this.child(txt(reason, 11, p.muted))
                     })
                     .when_some(self.notice.clone(), |this, notice| {
                         this.child(txt(notice, 11, p.success))
                     })
                     .when_some(self.error.clone(), |this, error| {
+                        this.child(txt(error, 11, p.danger))
+                    })
+                    .when_some(self.replies.action_error.clone(), |this, error| {
                         this.child(txt(error, 11, p.danger))
                     }),
             ),
@@ -843,7 +958,11 @@ impl WinBattery {
                     .flex_col()
                     .gap_3()
                     .child(txt("Closing the window", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(txt("The service keeps enforcing either way.", 11, p.muted))
+                    .child(txt(
+                        "Closing the app does not change service policy.",
+                        11,
+                        p.muted,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -875,7 +994,7 @@ impl WinBattery {
                     .gap_1()
                     .child(txt("WinBattery", 14, p.text).font_weight(FontWeight::MEDIUM))
                     .child(txt(
-                        "HP firmware provider · hpqBIOSInt4 · mode-shifted writes",
+                        "Provider support and write capability are reported by the service.",
                         11,
                         p.muted,
                     ))
@@ -944,15 +1063,17 @@ impl Render for WinBattery {
             .h(px(root_h))
             .flex()
             .track_focus(&self.focus)
-            .on_key_down(
-                cx.listener(|_this, event: &gpui::KeyDownEvent, window, _cx| {
-                    match event.keystroke.key.as_str() {
-                        "tab" if event.keystroke.modifiers.shift => window.focus_prev(),
-                        "tab" => window.focus_next(),
-                        _ => {}
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(),
+                    "tab" => window.focus_next(),
+                    "escape" if this.bios_edit.is_some() => {
+                        this.bios_edit = None;
+                        cx.notify();
                     }
-                }),
-            )
+                    _ => {}
+                }
+            }))
             .bg(rgba(p.bg))
             .text_color(rgba(p.text))
             .font_family("Segoe UI Variable Text")
@@ -1194,13 +1315,17 @@ fn hero(status: &StatusSnapshot, p: Palette, display: u32) -> Div {
     // reading the pack. What is on screen is then history, and it has to say
     // so instead of passing for the current charge.
     let age_ms = winbattery_core::now_ms().saturating_sub(status.updated_at_ms);
-    let stale = state.is_some() && age_ms > 15_000;
+    let current_reading = status.reading_is_current(winbattery_core::now_ms());
 
     // The chip reports the outcome, not the intent. A stop that was written and
     // did not take is a failure the owner must see at a glance, so "charging"
     // while inhibited reads as a fault, not as success.
     let headline = if state.is_none() {
         "No battery data"
+    } else if status.last_error.is_some() {
+        "Battery state unverified"
+    } else if !current_reading {
+        "Battery data is stale"
     } else if monitoring {
         "Monitoring only"
     } else if holding && charging && above {
@@ -1218,7 +1343,7 @@ fn hero(status: &StatusSnapshot, p: Palette, display: u32) -> Div {
     };
     let headline_color = if state.is_none() {
         p.muted
-    } else if monitoring {
+    } else if !current_reading || monitoring {
         p.warning
     } else if holding && charging {
         p.danger
@@ -1326,7 +1451,9 @@ fn hero(status: &StatusSnapshot, p: Palette, display: u32) -> Div {
                     .w_full()
                     .child(txt("0%", 11, p.muted))
                     .child(txt(
-                        if monitoring {
+                        if !current_reading {
+                            format!("Limit {stop}% · unverified")
+                        } else if monitoring {
                             // "HP controls charging" claimed a limit that was
                             // not applied: at 100% under an 80% limit it read
                             // as a promise beside a bar full past the marker.
@@ -1339,21 +1466,25 @@ fn hero(status: &StatusSnapshot, p: Palette, display: u32) -> Div {
                     ))
                     .child(txt("100%", 11, p.muted)),
             )
-            .when(stale, |this| {
+            .when(!current_reading && state.is_some(), |this| {
                 this.child(txt(
-                    format!("Windows value is {}s old", age_ms / 1000),
+                    format!("Last battery reading is {}s old", age_ms / 1000),
                     11,
                     p.warning,
                 ))
+            })
+            .when_some(status.last_error.clone(), |this, error| {
+                this.child(txt(error, 11, p.warning))
             })
             // The rule card below already quotes Windows when the two agree.
             // Here it is printed only when they do not, because that is the one
             // case the owner cannot see anywhere else.
             .when(
-                report
-                    .evidence
-                    .iter()
-                    .any(|signal| matches!(signal, Signal::WindowsDisagrees { .. })),
+                current_reading
+                    && report
+                        .evidence
+                        .iter()
+                        .any(|signal| matches!(signal, Signal::WindowsDisagrees { .. })),
                 |this| {
                     this.child(txt(
                         windows_disagreement_line(report, charging),
@@ -1362,7 +1493,7 @@ fn hero(status: &StatusSnapshot, p: Palette, display: u32) -> Div {
                     ))
                 },
             )
-            .when(report.contradicted, |this| {
+            .when(current_reading && report.contradicted, |this| {
                 this.child(txt(contradiction_line(report), 11, p.danger))
             }),
     )
@@ -1454,6 +1585,8 @@ fn rate_card(status: &StatusSnapshot, p: Palette) -> Div {
     };
     let subtitle = if status.state.is_none() {
         "No battery reading yet.".to_string()
+    } else if !status.reading_is_current(winbattery_core::now_ms()) {
+        "Last measured rate; current battery state is unavailable.".to_string()
     } else if current.is_some() {
         format!("{state} · measured over the last 15 minutes")
     } else {
@@ -1770,6 +1903,7 @@ fn band_card(
 ) -> Div {
     let stop = status.band_stop;
     let resume = status.band_resume;
+    let current_reading = status.reading_is_current(winbattery_core::now_ms());
     let above = status
         .state
         .as_ref()
@@ -1796,7 +1930,9 @@ fn band_card(
         .as_ref()
         .filter(|state| state.percent_known)
         .map(|state| state.percent);
-    let detail = if status.effective == EffectiveMode::Monitor {
+    let detail = if !current_reading {
+        format!("Saved limit {stop}% · enforcement unverified until a fresh reading.")
+    } else if status.effective == EffectiveMode::Monitor {
         format!("Monitor only: your {stop}% limit is not enforced.")
     } else if above && charging {
         format!("Above {stop}%: still charging. The firmware has not stopped it yet.")
@@ -1808,14 +1944,14 @@ fn band_card(
     // The stop is not the settle. Nothing on the adapter lowers a pack, so the
     // only sentence that answers "why is it still at 82?" is the one that says
     // where the drop will come from.
-    let settles = (above && !charging && status.effective != EffectiveMode::Monitor).then(|| {
+    let settles = (current_reading && above && !charging && status.effective != EffectiveMode::Monitor).then(|| {
         format!(
             "It rests here on the adapter and settles only on battery; charging resumes below {resume}%."
         )
     });
     // Windows' own words, quoted: AC stays connected by design, so a stopped
     // charge reads as "not charging", never as "on battery".
-    let measured = if status.state.is_none() {
+    let measured = if !current_reading {
         String::new()
     } else if charging {
         "Windows: AC connected, charging".to_string()
@@ -1879,6 +2015,7 @@ fn band_card(
 
 fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<WinBattery>) -> Div {
     let feature = status.bios_features.first();
+    let blocked = bios_controls::write_block(status);
 
     card(p).child(
         div()
@@ -1897,7 +2034,8 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
                         Some(feature) if !feature.enabled_known => chip("Unreadable", p.muted),
                         Some(feature) if feature.enabled => chip("Enabled", p.muted),
                         Some(_) => chip("Disabled", p.muted),
-                        None => chip("None detected", p.success),
+                        None if blocked.is_some() => chip("Observation only", p.warning),
+                        None => chip("None detected", p.muted),
                     }),
             )
             .child(match feature {
@@ -1921,7 +2059,7 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
                         p.muted,
                     )),
                 None => txt(
-                    "No OEM charge limit detected. WinBattery is in full control.",
+                    "No OEM charge feature detected. This does not establish firmware write support.",
                     11,
                     p.muted,
                 ),
@@ -1946,7 +2084,9 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
                         },
                         p,
                         cx,
-                        busy,
+                        busy || status.provider.is_none()
+                            || status.provider_error.is_some()
+                            || matches!(status.conflict, ConflictState::Degraded { .. }),
                     ))
                     .child(policy_button(
                         "Monitor only",
@@ -1957,6 +2097,17 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
                         busy,
                     )),
             )
+            .when_some(blocked.clone(), |this, reason| this.child(txt(reason, 11, p.warning)))
+            .when(bios_controls::retry_available(status), |this| {
+                this.child(txt(
+                    "Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.",
+                    11,
+                    p.warning,
+                ))
+                .child(secondary_button("Retry pending writes", p, cx, busy, |this, cx| {
+                    this.retry_firmware(cx)
+                }))
+            })
             // What the selected mode actually does, in one line: the labels
             // alone cannot carry the difference.
             .child(txt(
@@ -1965,7 +2116,7 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
                         "WinBattery reports only; nothing is written to the firmware."
                     }
                     BiosPolicy::Automatic | BiosPolicy::Always => {
-                        "The service stops charging at your limit and reads the mode back."
+                        "Enforcement is requested; only service read-back confirms whether it is applied."
                     }
                 },
                 11,
@@ -2374,7 +2525,8 @@ fn policy_button(
         .border_1()
         .border_color(rgba(if selected { p.accent } else { p.border }))
         .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM);
+        .font_weight(FontWeight::MEDIUM)
+        .child(label);
 
     if disabled {
         return button
@@ -2394,8 +2546,7 @@ fn policy_button(
                 this.bg(rgba(p.surface))
                     .text_color(rgba(p.text))
                     .hover(move |style| style.bg(rgba(p.surface_hover)))
-            })
-            .child(label),
+            }),
         cx,
         Rc::new(move |this: &mut WinBattery, cx: &mut Context<WinBattery>| {
             this.set_policy(value, cx);
@@ -2494,8 +2645,11 @@ fn policy_name(policy: BiosPolicy) -> &'static str {
     }
 }
 
-fn effective_name(effective: EffectiveMode) -> &'static str {
-    match effective {
+fn effective_name(status: &StatusSnapshot) -> &'static str {
+    if !status.reading_is_current(winbattery_core::now_ms()) {
+        return "Unverified";
+    }
+    match status.effective {
         EffectiveMode::Enforce => "Enforcing",
         EffectiveMode::Monitor => "Monitoring",
     }
