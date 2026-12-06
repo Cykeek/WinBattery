@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dev-logs = []
+
 [dependencies]
 winbattery-core = { path = "../winbattery-core" }
 anyhow.workspace = true

@@ -5,18 +5,21 @@ use anyhow::{Context, Result};
 use tokio::sync::oneshot;
 use winbattery_core::band::{ChargeBand, DEFAULT_DELTA};
 use winbattery_core::charge::{ChargeMode, ChargeState};
-use winbattery_core::charging::ChargeFlow;
+use winbattery_core::charging::{ChargeFlow, GAP_MS};
 use winbattery_core::charging::{ChargingDetector, ChargingReport, Sample};
 use winbattery_core::classify::charge_features;
 use winbattery_core::conflict::ConflictResolution;
+use winbattery_core::devlog::Level;
 use winbattery_core::diagnostics::{DiagnosticsExport, redacted_bundle};
+use winbattery_core::error_codes::DiagnosticCode as Code;
+use winbattery_core::health::HealthTelemetry;
 use winbattery_core::ipc::{
     ConflictEventRecord, DiagnosticsSnapshot, MutationOutcome, MutationStep, PROTOCOL_VERSION,
     Response, StatusSnapshot,
 };
 use winbattery_core::policy::{BiosPolicy, effective_mode};
-use winbattery_core::provider::{Capabilities, ChargeControl};
-use winbattery_core::rate::RateRing;
+use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, ProviderError};
+use winbattery_core::rate::{DRAIN_WINDOWS_MINUTES, DrainRing, RateRing};
 use winbattery_core::ticker::Ticker;
 
 use crate::engine::Engine;
@@ -38,6 +41,10 @@ pub enum Command {
     },
     SetPolicy {
         policy: BiosPolicy,
+        reply: oneshot::Sender<Response>,
+    },
+    SetDrainWindow {
+        minutes: u8,
         reply: oneshot::Sender<Response>,
     },
     Resolve {
@@ -65,6 +72,7 @@ pub enum Command {
 /// A write to `Inhibit` is a request, not a result. The worker watches the
 /// pack for this long before it calls the stop effective.
 const WRITE_VERIFY_MS: u64 = 30_000;
+const HEALTH_REFRESH_MS: u64 = 5 * 60 * 1000;
 
 struct Verify {
     until_ms: u64,
@@ -93,6 +101,19 @@ fn sample_of(state: &ChargeState) -> Sample {
     }
 }
 
+fn same_sample(left: &Sample, right: &Sample) -> bool {
+    left.at_ms == right.at_ms
+        && left.percent == right.percent
+        && left.percent_known == right.percent_known
+        && left.ac_online == right.ac_online
+        && left.charging == right.charging
+        && left.discharging == right.discharging
+        && left.remaining_mwh == right.remaining_mwh
+        && left.full_mwh == right.full_mwh
+        && left.windows_code == right.windows_code
+        && left.inhibit_confirmed == right.inhibit_confirmed
+}
+
 pub struct Worker<P = Provider> {
     provider: P,
     engine: Engine,
@@ -100,7 +121,10 @@ pub struct Worker<P = Provider> {
     inventory: Option<winbattery_core::bios::BiosInventory>,
     inventory_at_ms: u64,
     last_state: Option<ChargeState>,
+    health: Option<HealthTelemetry>,
+    health_attempt_at_ms: Option<u64>,
     last_error: Option<String>,
+    last_error_code: Option<Code>,
     events: Vec<ConflictEventRecord>,
     settings: Settings,
     save_settings: fn(&Settings) -> std::io::Result<()>,
@@ -109,14 +133,21 @@ pub struct Worker<P = Provider> {
     inventory_error: Option<String>,
     provider_error: Option<String>,
     write_uncertain: Option<String>,
+    write_uncertain_code: Option<Code>,
     mutation: MutationOutcome,
     charging: ChargingDetector,
+    charging_sample: Option<Sample>,
     charging_report: ChargingReport,
+    rate_charging: ChargingDetector,
+    rate_sample: Option<Sample>,
+    rate_flow: ChargeFlow,
     verify: Option<Verify>,
     /// The measured rate, kept in memory: a line stitched across a service
     /// restart would be an invention, so the ring starts empty and the card
     /// says it is collecting.
     rates: RateRing,
+    rate_last_at_ms: Option<u64>,
+    drain: DrainRing,
     /// The daily record and the seal that vouches for it.
     store: Store,
 }
@@ -159,23 +190,44 @@ impl<P: ChargeControl> Worker<P> {
                 Some(error.to_string()),
             ),
         };
-        let (state, last_error) = match provider.read() {
-            Ok(state) => (Some(state), None),
-            Err(error) => (None, Some(error.to_string())),
+        let (state, last_error, last_error_code) = match provider.read() {
+            Ok(state) => (Some(state), None, None),
+            Err(error) => {
+                let message = error.to_string();
+                let code = diagnostic_code(&anyhow::Error::new(error));
+                (None, Some(message), Some(code))
+            }
         };
         let mut charging = ChargingDetector::new();
-        let charging_report = state
+        let charging_sample = state.as_ref().map(sample_of);
+        let charging_report = charging_sample
             .as_ref()
-            .map(|state| charging.sample(&sample_of(state)))
+            .map(|sample| charging.sample(sample))
             .unwrap_or_default();
+        let mut rate_charging = ChargingDetector::new();
+        let rate_flow = charging_sample
+            .as_ref()
+            .map(|sample| rate_charging.sample(sample).flow)
+            .unwrap_or(ChargeFlow::Unknown);
+        let rate_last_at_ms = state.as_ref().and_then(|state| {
+            (rate_flow == ChargeFlow::Charging && state.percent_known && state.percent <= 100)
+                .then_some(state.read_at_ms)
+        });
         let (inventory, inventory_error) = match provider.read_inventory() {
             Ok(inventory) => (Some(inventory), None),
             Err(error) => (None, Some(error.to_string())),
         };
         let features = inventory.as_ref().map(charge_features).unwrap_or_default();
         let band = ChargeBand::new(settings.stop, DEFAULT_DELTA)?;
+        if !DRAIN_WINDOWS_MINUTES.contains(&settings.drain_window_minutes) {
+            anyhow::bail!("drain window must be 3, 5, 10, or 15 minutes");
+        }
         let mut engine = Engine::new(band, settings.policy);
         engine.set_features(features);
+        let mut drain = DrainRing::default();
+        if let Some(state) = &state {
+            drain.push(state, charging_report.flow);
+        }
 
         let mut worker = Self {
             provider,
@@ -183,7 +235,10 @@ impl<P: ChargeControl> Worker<P> {
             capabilities,
             inventory,
             inventory_at_ms: now_ms(),
+            last_error_code,
             last_state: state,
+            health: None,
+            health_attempt_at_ms: None,
             last_error,
             events: Vec::new(),
             settings,
@@ -193,30 +248,110 @@ impl<P: ChargeControl> Worker<P> {
             inventory_error,
             provider_error,
             write_uncertain: None,
+            write_uncertain_code: None,
             mutation: empty_mutation(),
             charging,
+            charging_sample,
             charging_report,
+            rate_charging,
+            rate_sample: charging_sample,
+            rate_flow,
             verify: None,
             rates: RateRing::new(),
+            rate_last_at_ms,
+            drain,
             store,
         };
         worker.observe(now_ms());
+        if worker.last_error.is_none() {
+            worker.refresh_health(now_ms());
+        }
+        crate::log::detailed(
+            Level::Info,
+            "service.worker_initialized",
+            "worker initialized",
+            None,
+            None,
+            None,
+            serde_json::json!({
+                "provider": worker.capabilities.provider,
+                "supports_auto": worker.capabilities.supports_auto,
+                "supports_inhibit": worker.capabilities.supports_inhibit,
+                "requires_ac": worker.capabilities.requires_ac,
+                "quirks_count": worker.capabilities.quirks.len(),
+                "inventory_present": worker.inventory.is_some(),
+                "inventory_error_present": worker.inventory_error.is_some(),
+                "initial_error_present": worker.last_error.is_some(),
+                "initial_error_code": worker.last_error_code.map(|code| format!("{code:?}")),
+            }),
+        );
         Ok(worker)
     }
 
     pub fn tick(&mut self, apply: bool) -> Result<()> {
+        let result = self.tick_control(apply);
+        if result.is_ok() {
+            self.refresh_health(now_ms());
+        } else {
+            self.health = None;
+        }
+        result
+    }
+
+    fn refresh_health(&mut self, now: u64) {
+        self.health = self.health.take().filter(|health| health.is_current(now));
+        if self
+            .health_attempt_at_ms
+            .is_some_and(|at| now >= at && now - at < HEALTH_REFRESH_MS)
+        {
+            return;
+        }
+        self.health_attempt_at_ms = Some(now);
+        self.health = self
+            .provider
+            .read_health()
+            .filter(|health| health.is_current(now_ms()));
+        match &self.health {
+            Some(health) => crate::log::detailed(
+                Level::Info,
+                "sensor.health_read",
+                "battery health telemetry read",
+                None,
+                None,
+                Some("ok"),
+                serde_json::json!({
+                    "cycles": health.cycles,
+                    "designed_capacity_mwh": health.designed_capacity_mwh,
+                    "full_charge_capacity_mwh": health.full_charge_capacity_mwh,
+                    "read_at_ms": health.read_at_ms,
+                    "age_ms": now_ms().saturating_sub(health.read_at_ms),
+                }),
+            ),
+            None => crate::log::warn(
+                "sensor.health_read_failed",
+                "health read returned no current telemetry",
+            ),
+        }
+    }
+
+    fn tick_control(&mut self, apply: bool) -> Result<()> {
         let now = now_ms();
-        let state = match self.provider.read() {
+        let state = match self.read_state() {
             Ok(state) => state,
             Err(error) => {
+                let error = anyhow::Error::new(error).context(Code::FirmwareRead);
+                self.reset_rate();
+                self.drain.reset();
                 self.last_error = Some(error.to_string());
-                return Err(error.into());
+                self.last_error_code = Some(diagnostic_code(&error));
+                return Err(error);
             }
         };
         self.set_state(state.clone());
         self.check_verification(&state, now);
         self.observe(now);
         self.last_error = None;
+        self.last_error_code = None;
 
         if now.saturating_sub(self.inventory_at_ms) > 5 * 60 * 1000 {
             match self.provider.read_inventory() {
@@ -281,12 +416,18 @@ impl<P: ChargeControl> Worker<P> {
         authorization: WriteAuthorization,
     ) -> Result<ChargeMode> {
         if let Some(reason) = &self.write_uncertain {
-            anyhow::bail!("firmware writes blocked until explicit retry: {reason}");
+            return Err(anyhow::anyhow!(
+                "firmware writes blocked until explicit retry: {reason}"
+            ))
+            .context(Code::WriteUncertain);
         }
         match authorization {
             WriteAuthorization::Enforcement | WriteAuthorization::LimitRaise { .. } => {
                 if self.engine.policy() == BiosPolicy::MonitorOnly || self.engine.is_degraded() {
-                    anyhow::bail!("firmware writes are blocked by policy or degraded state");
+                    return Err(anyhow::anyhow!(
+                        "firmware writes are blocked by policy or degraded state"
+                    ))
+                    .context(Code::PolicyBlocked);
                 }
             }
             WriteAuthorization::FailOpen => {
@@ -295,7 +436,8 @@ impl<P: ChargeControl> Worker<P> {
                     || mode != ChargeMode::Auto
                     || self.fail_open_attempted
                 {
-                    anyhow::bail!("fail-open write is not authorized");
+                    return Err(anyhow::anyhow!("fail-open write is not authorized"))
+                        .context(Code::PolicyBlocked);
                 }
                 self.fail_open_attempted = true;
             }
@@ -305,7 +447,8 @@ impl<P: ChargeControl> Worker<P> {
                     || !self.restore_authorized
                     || mode != ChargeMode::Auto
                 {
-                    anyhow::bail!("restore write is not authorized");
+                    return Err(anyhow::anyhow!("restore write is not authorized"))
+                        .context(Code::PolicyBlocked);
                 }
                 self.restore_authorized = false;
             }
@@ -315,14 +458,21 @@ impl<P: ChargeControl> Worker<P> {
             ChargeMode::Inhibit => self.capabilities.supports_inhibit,
         };
         if !supported {
-            anyhow::bail!("provider does not support {}", mode.as_str());
+            return Err(anyhow::anyhow!(
+                "provider does not support {}",
+                mode.as_str()
+            ))
+            .context(Code::ProviderUnavailable);
         }
         let fresh = self
-            .provider
-            .read()
+            .read_state()
+            .context(Code::FirmwareRead)
             .context("reading current state before firmware write")?;
         if self.capabilities.requires_ac && !fresh.ac_online {
-            anyhow::bail!("provider requires AC power for firmware writes");
+            return Err(anyhow::anyhow!(
+                "provider requires AC power for firmware writes"
+            ))
+            .context(Code::AcRequired);
         }
         let authorized = match authorization {
             WriteAuthorization::Enforcement => matches!(
@@ -343,7 +493,10 @@ impl<P: ChargeControl> Worker<P> {
         };
         if !authorized {
             self.set_state(fresh);
-            anyhow::bail!("fresh telemetry no longer authorizes the firmware change");
+            return Err(anyhow::anyhow!(
+                "fresh telemetry no longer authorizes the firmware change"
+            ))
+            .context(Code::StateChanged);
         }
         self.set_state(fresh);
 
@@ -358,7 +511,7 @@ impl<P: ChargeControl> Worker<P> {
         let observed = match write_result {
             Ok(_) => {
                 self.mutation.firmware = MutationStep::Succeeded;
-                match self.provider.read() {
+                match self.read_state() {
                     Ok(state) => {
                         let observed = state.mode;
                         self.mutation.read_back = MutationStep::Succeeded;
@@ -370,23 +523,27 @@ impl<P: ChargeControl> Worker<P> {
                             "{} accepted; read-back unavailable: {error}",
                             mode.as_str()
                         ));
+                        self.write_uncertain_code = Some(Code::ReadBackUnavailable);
                         self.last_error = Some(error.to_string());
+                        self.last_error_code = Some(Code::ReadBackUnavailable);
                         self.mutation.read_back = MutationStep::Unknown;
                         self.record_event("read_back_error", error.to_string());
                         crate::log::line(format!(
                             "read_back_error after {}: {error}",
                             mode.as_str()
                         ));
-                        return Err(error.into());
+                        return Err(error).context(Code::ReadBackUnavailable);
                     }
                 }
             }
             Err(error) => {
                 self.write_uncertain = Some(format!("{} outcome unknown: {error}", mode.as_str()));
+                self.write_uncertain_code = Some(Code::WriteUncertain);
                 self.last_error = Some(error.to_string());
+                self.last_error_code = Some(Code::WriteUncertain);
                 self.record_event("write_error", error.to_string());
                 crate::log::line(format!("write_error {}: {error:#}", mode.as_str()));
-                return Err(error.into());
+                return Err(error).context(Code::WriteUncertain);
             }
         };
 
@@ -400,11 +557,14 @@ impl<P: ChargeControl> Worker<P> {
                 observed.as_str()
             );
             self.last_error = Some(detail.clone());
+            self.last_error_code = Some(Code::WriteMismatch);
             self.mutation.read_back = MutationStep::Failed;
             self.record_event("write_mismatch", detail.clone());
             crate::log::line(format!("write_mismatch {detail}"));
             self.charging.reset_trend();
-            anyhow::bail!("firmware read-back mismatch: {detail}");
+            self.charging_sample = None;
+            return Err(anyhow::anyhow!("firmware read-back mismatch: {detail}"))
+                .context(Code::WriteMismatch);
         }
 
         self.record_event(
@@ -426,6 +586,7 @@ impl<P: ChargeControl> Worker<P> {
             before
         ));
         self.charging.reset_trend();
+        self.charging_sample = None;
         Ok(observed)
     }
 
@@ -434,7 +595,17 @@ impl<P: ChargeControl> Worker<P> {
     /// which tick they came from.
     fn set_state(&mut self, state: ChargeState) {
         let previous = self.charging_report.clone();
-        let report = self.charging.sample(&sample_of(&state));
+        let sample = sample_of(&state);
+        let report = if self
+            .charging_sample
+            .as_ref()
+            .is_some_and(|last| same_sample(last, &sample))
+        {
+            previous.clone()
+        } else {
+            self.charging_sample = Some(sample);
+            self.charging.sample(&sample)
+        };
         if report.contradicted && !previous.contradicted {
             self.record_event(
                 "charging_contradiction",
@@ -447,8 +618,62 @@ impl<P: ChargeControl> Worker<P> {
         }
         if report.flow != previous.flow {
             self.record_event("charging", format!("{:?}", report.flow));
+            crate::log::detailed(
+                Level::Info,
+                "charging.flow_changed",
+                "canonical charging flow changed",
+                None,
+                None,
+                None,
+                serde_json::json!({
+                    "from": format!("{:?}", previous.flow),
+                    "to": format!("{:?}", report.flow),
+                    "percent": state.percent,
+                    "ac_online": state.ac_online,
+                    "charging_flag": state.charging,
+                }),
+            );
+        }
+        if report.flow != ChargeFlow::Charging || !state.percent_known || state.percent > 100 {
+            self.reset_rate();
         }
         self.charging_report = report;
+        self.drain.push(&state, self.charging_report.flow);
+        {
+            let flow = self.charging_report.flow;
+            let reason = if state.ac_online {
+                "ac_online"
+            } else if state.charging {
+                "charging"
+            } else if matches!(state.windows_code, Some(6..=9)) {
+                "windows_code_6_to_9"
+            } else if !state.percent_known {
+                "percent_unknown"
+            } else if state.percent > 100 {
+                "percent_over_100"
+            } else if flow != ChargeFlow::Discharging {
+                "flow_not_discharging"
+            } else {
+                "collecting"
+            };
+            let window = self.settings.drain_window_minutes;
+            let drain_value = self.drain.current(now_ms(), window);
+            crate::log::detailed(
+                Level::Debug,
+                "sensor.drain_state",
+                "drain collection state",
+                None,
+                None,
+                None,
+                serde_json::json!({
+                    "eligible": reason == "collecting",
+                    "reason": reason,
+                    "drain_window_minutes": window,
+                    "drain_percent_per_hour": drain_value,
+                    "flow": format!("{flow:?}"),
+                }),
+            );
+        }
         self.last_state = Some(state);
     }
 
@@ -477,9 +702,8 @@ impl<P: ChargeControl> Worker<P> {
         }
     }
 
-    /// One reading feeds both graphs: the rate ring and the daily record. The
-    /// flow comes from the measured report, not the firmware bit, so a held
-    /// pack whose percent creeps up is not counted as a charge.
+    /// One reading feeds the charging rate and daily record. The rate belongs
+    /// only to a contiguous session confirmed by the measured report.
     fn observe(&mut self, now: u64) {
         let Some((at, percent, percent_known, ac_online)) = self.last_state.as_ref().map(|state| {
             (
@@ -489,10 +713,21 @@ impl<P: ChargeControl> Worker<P> {
                 state.ac_online,
             )
         }) else {
+            self.reset_rate();
             return;
         };
         let flow = self.charging_report.flow;
-        self.rates.push(at, percent, percent_known);
+        if flow == ChargeFlow::Charging
+            && self.rate_flow == ChargeFlow::Charging
+            && percent_known
+            && percent <= 100
+            && self.rate_last_at_ms == Some(at)
+        {
+            self.rates.push(at, percent, true);
+            self.rate_last_at_ms = Some(at);
+        } else {
+            self.reset_rate();
+        }
         self.store.record(
             at,
             percent,
@@ -502,6 +737,114 @@ impl<P: ChargeControl> Worker<P> {
             flow == ChargeFlow::Discharging,
         );
         self.store.maybe_save(now);
+    }
+
+    fn reset_rate(&mut self) {
+        self.rates = RateRing::new();
+        self.rate_last_at_ms = None;
+    }
+
+    fn read_state(&mut self) -> std::result::Result<ChargeState, ProviderError> {
+        match self.provider.read() {
+            Ok(state) => {
+                crate::log::detailed(
+                    Level::Info,
+                    "sensor.read",
+                    "provider read completed",
+                    None,
+                    None,
+                    Some("ok"),
+                    serde_json::json!({
+                        "percent": state.percent,
+                        "percent_known": state.percent_known,
+                        "ac_online": state.ac_online,
+                        "charging_flag": state.charging,
+                        "discharging_flag": state.discharging,
+                        "windows_code": state.windows_code,
+                        "charge_rate_mw": state.charge_rate_mw,
+                        "remaining_mwh": state.remaining_mwh,
+                        "full_charge_mwh": state.full_charge_mwh,
+                        "remaining_seconds": state.remaining_seconds,
+                        "temperature_celsius": state.battery_temperature_celsius,
+                        "temperature_age_ms": state.battery_temperature_read_at_ms.map(|at| state.read_at_ms.saturating_sub(at)),
+                        "mode": state.mode.as_str(),
+                    }),
+                );
+                self.validate_rate_read(&state);
+                Ok(state)
+            }
+            Err(error) => {
+                crate::log::detailed(
+                    Level::Error,
+                    "sensor.read_failed",
+                    error.to_string(),
+                    None,
+                    None,
+                    Some("error"),
+                    serde_json::Value::Null,
+                );
+                self.rate_flow = ChargeFlow::Unknown;
+                self.rate_charging.reset_trend();
+                self.rate_sample = None;
+                self.reset_rate();
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_rate_read(&mut self, state: &ChargeState) {
+        let sample = sample_of(state);
+        if !self
+            .rate_sample
+            .as_ref()
+            .is_some_and(|last| same_sample(last, &sample))
+        {
+            self.rate_sample = Some(sample);
+            self.rate_flow = self.rate_charging.sample(&sample).flow;
+        }
+        if self.rate_flow != ChargeFlow::Charging || !state.percent_known || state.percent > 100 {
+            let reason = if self.rate_flow != ChargeFlow::Charging {
+                "flow_not_charging"
+            } else if !state.percent_known {
+                "percent_unknown"
+            } else {
+                "percent_over_100"
+            };
+            crate::log::detailed(
+                Level::Debug,
+                "rate.session_reset",
+                "charging rate session reset",
+                None,
+                None,
+                None,
+                serde_json::json!({
+                    "reason": reason,
+                    "flow": format!("{:?}", self.rate_flow),
+                    "percent": state.percent,
+                }),
+            );
+            self.reset_rate();
+            return;
+        }
+        if self
+            .rate_last_at_ms
+            .is_some_and(|last| state.read_at_ms < last || state.read_at_ms - last > GAP_MS)
+        {
+            let gap_ms = self
+                .rate_last_at_ms
+                .map(|last| state.read_at_ms.saturating_sub(last));
+            crate::log::detailed(
+                Level::Debug,
+                "rate.session_reset",
+                "charging rate session reset",
+                None,
+                None,
+                None,
+                serde_json::json!({"reason": "gap", "gap_ms": gap_ms, "gap_limit_ms": GAP_MS}),
+            );
+            self.reset_rate();
+        }
+        self.rate_last_at_ms = Some(state.read_at_ms);
     }
 
     pub fn flush(&mut self) {
@@ -529,6 +872,15 @@ impl<P: ChargeControl> Worker<P> {
             conflict: self.engine.conflict().clone(),
             bios_features: self.engine.features().to_vec(),
             last_error: self.last_error.clone(),
+            last_error_code: self.last_error_code,
+            provider_error_code: if self.write_uncertain.is_some() {
+                self.write_uncertain_code.or(Some(Code::WriteUncertain))
+            } else {
+                self.provider_error
+                    .as_ref()
+                    .map(|_| Code::ProviderUnavailable)
+            },
+            inventory_error_code: self.inventory_error.as_ref().map(|_| Code::BiosInventory),
             inventory_error: self.inventory_error.clone(),
             provider_error: self
                 .provider_error
@@ -541,8 +893,17 @@ impl<P: ChargeControl> Worker<P> {
                 .unwrap_or_default(),
             charging: self.charging_report.clone(),
             rate: self.rates.series(),
+            drain_window_minutes: self.settings.drain_window_minutes,
+            idle_drain_percent_per_hour: self
+                .drain
+                .current(now_ms(), self.settings.drain_window_minutes),
+            drain_collecting_since_ms: self.drain.collecting_since_ms(),
             history: self.store.published(),
             record: self.store.status(),
+            health: self
+                .health
+                .clone()
+                .filter(|health| health.is_current(now_ms())),
             // The moment the pack was read, not the moment this reply was
             // built: a snapshot that stamps itself with the reply time hides a
             // worker that stopped reading, which is what the owner saw.
@@ -554,6 +915,8 @@ impl<P: ChargeControl> Worker<P> {
         };
         if !status.reading_is_current(now_ms()) {
             status.effective = winbattery_core::policy::EffectiveMode::Monitor;
+            status.idle_drain_percent_per_hour = None;
+            status.drain_collecting_since_ms = None;
         }
         status
     }
@@ -569,7 +932,7 @@ impl<P: ChargeControl> Worker<P> {
 
     pub fn set_band(&mut self, stop: u8) -> Result<()> {
         let previous = self.engine.band().stop;
-        let band = ChargeBand::new(stop, DEFAULT_DELTA)?;
+        let band = ChargeBand::new(stop, DEFAULT_DELTA).context(Code::InvalidLimit)?;
         let mut next_settings = self.settings;
         next_settings.stop = stop;
         self.persist_settings(next_settings)
@@ -577,13 +940,14 @@ impl<P: ChargeControl> Worker<P> {
         self.engine.set_band(band);
         if self.engine.policy() != BiosPolicy::MonitorOnly && !self.engine.is_degraded() {
             let fresh = self
-                .provider
-                .read()
+                .read_state()
+                .context(Code::FirmwareRead)
                 .context("reading firmware before limit increase")?;
             if stop > previous && self.capabilities.requires_ac && !fresh.ac_online {
-                anyhow::bail!(
+                return Err(anyhow::anyhow!(
                     "charge limit saved; provider requires AC power to apply an increase"
-                );
+                ))
+                .context(Code::AcRequired);
             }
             if band.release_on_raise(previous, &fresh) {
                 self.write_firmware(
@@ -602,6 +966,19 @@ impl<P: ChargeControl> Worker<P> {
         self.engine.set_policy(policy);
     }
 
+    fn set_drain_window(&mut self, minutes: u8) -> Result<()> {
+        if !DRAIN_WINDOWS_MINUTES.contains(&minutes) {
+            return Err(anyhow::anyhow!(
+                "drain window must be 3, 5, 10, or 15 minutes"
+            ))
+            .context(Code::InvalidRequest);
+        }
+        let mut settings = self.settings;
+        settings.drain_window_minutes = minutes;
+        self.persist_settings(settings)
+            .context("persisting drain window")
+    }
+
     pub fn resolve(&mut self, resolution: ConflictResolution) -> Result<()> {
         match resolution {
             ConflictResolution::UseBios => {
@@ -613,12 +990,13 @@ impl<P: ChargeControl> Worker<P> {
                 self.engine.resolve(resolution, now_ms());
             }
             ConflictResolution::Retry => {
-                self.provider
-                    .read()
+                self.read_state()
+                    .context(Code::FirmwareRead)
                     .context("checking firmware before explicit retry")?;
                 self.engine.resolve(resolution, now_ms());
                 self.fail_open_attempted = false;
                 self.write_uncertain = None;
+                self.write_uncertain_code = None;
                 self.tick(true)
                     .context("applying explicit firmware retry")?;
             }
@@ -632,6 +1010,7 @@ impl<P: ChargeControl> Worker<P> {
             | Command::Diagnostics(reply)
             | Command::SetBand { reply, .. }
             | Command::SetPolicy { reply, .. }
+            | Command::SetDrainWindow { reply, .. }
             | Command::Resolve { reply, .. }
             | Command::RestoreAuto { reply }
             | Command::ApplyOnce { reply }
@@ -640,6 +1019,13 @@ impl<P: ChargeControl> Worker<P> {
             Command::Shutdown => false,
         };
         if abandoned {
+            crate::log::debug(
+                "service.command_abandoned",
+                format!(
+                    "command {} abandoned by the client before handling",
+                    command_name(&command)
+                ),
+            );
             return;
         }
         self.mutation = empty_mutation();
@@ -674,21 +1060,31 @@ impl<P: ChargeControl> Worker<P> {
                 let response = self.mutation_response(result);
                 let _ = reply.send(response);
             }
+            Command::SetDrainWindow { minutes, reply } => {
+                let result = self.set_drain_window(minutes);
+                let response = self.mutation_response(result);
+                let _ = reply.send(response);
+            }
             Command::RestoreAuto { reply } => {
                 let result = (|| -> Result<()> {
                     if self.engine.policy() == BiosPolicy::MonitorOnly || self.engine.is_degraded()
                     {
-                        anyhow::bail!("restore is blocked by monitor-only or degraded state");
+                        return Err(anyhow::anyhow!(
+                            "restore is blocked by monitor-only or degraded state"
+                        ))
+                        .context(Code::PolicyBlocked);
                     }
                     if !self.capabilities.supports_auto || !self.capabilities.supports_inhibit {
-                        anyhow::bail!(
+                        return Err(anyhow::anyhow!(
                             "restore is unavailable: provider does not support charge control"
-                        );
+                        ))
+                        .context(Code::ProviderUnavailable);
                     }
                     if self.provider_error.is_some() || self.write_uncertain.is_some() {
-                        anyhow::bail!(
+                        return Err(anyhow::anyhow!(
                             "restore is unavailable: provider is not writable; retry first"
-                        );
+                        ))
+                        .context(Code::WriteUncertain);
                     }
                     let mut next_settings = self.settings;
                     next_settings.policy = BiosPolicy::MonitorOnly;
@@ -725,6 +1121,7 @@ impl<P: ChargeControl> Worker<P> {
                 Err(error) => {
                     let _ = reply.send(Response::Error {
                         message: error.to_string(),
+                        code: Some(Code::DiagnosticsExport),
                     });
                 }
             },
@@ -738,30 +1135,59 @@ impl<P: ChargeControl> Worker<P> {
             || self.provider_error.is_some()
             || self.write_uncertain.is_some()
         {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "BIOS edits are blocked by policy, degraded state, or unsupported provider"
-            );
+            ))
+            .context(if self.provider_error.is_some() {
+                Code::ProviderUnavailable
+            } else if self.write_uncertain.is_some() {
+                Code::WriteUncertain
+            } else {
+                Code::PolicyBlocked
+            });
         }
         if id.len() > 1024 || expected_current.len() > 1024 || value.len() > 1024 {
-            anyhow::bail!("BIOS edit exceeds input limits");
+            return Err(anyhow::anyhow!("BIOS edit exceeds input limits"))
+                .context(Code::BiosEditRejected);
         }
         let inventory = self
             .provider
             .read_inventory()
+            .context(Code::BiosInventory)
             .context("reading fresh BIOS metadata")?;
         let setting = inventory
             .resolve_edit(id, expected_current, value)
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)
+            .context(Code::BiosEditRejected)?;
         if setting.current == value {
+            self.mutation.read_back = MutationStep::Succeeded;
             return Ok(());
         }
-        self.mutation.firmware = MutationStep::Unknown;
-        if let Err(error) = self
+        match self
             .provider
             .write_bios_setting(id, expected_current, value)
         {
-            self.write_uncertain = Some(format!("BIOS write outcome unknown: {error}"));
-            return Err(error).context("BIOS write outcome not confirmed; no retry performed");
+            Err(BiosWriteError::NotSubmitted(error)) => {
+                let code = match error {
+                    ProviderError::Unavailable(_) => Code::ProviderUnavailable,
+                    ProviderError::Inventory(_) => Code::BiosInventory,
+                    ProviderError::Protocol(_) => Code::FirmwareProtocol,
+                    ProviderError::Read(_) => Code::FirmwareRead,
+                    ProviderError::Write(_) => Code::BiosEditRejected,
+                };
+                return Err(anyhow::Error::new(error)
+                    .context(code)
+                    .context("BIOS write was not submitted"));
+            }
+            Err(BiosWriteError::Submitted(error)) => {
+                self.mutation.firmware = MutationStep::Unknown;
+                self.write_uncertain = Some(format!("BIOS write outcome unknown: {error}"));
+                self.write_uncertain_code = Some(Code::BiosWriteUncertain);
+                return Err(anyhow::Error::new(error)
+                    .context(Code::BiosWriteUncertain)
+                    .context("BIOS write outcome not confirmed; no retry performed"));
+            }
+            Ok(()) => {}
         }
         self.mutation.firmware = MutationStep::Succeeded;
         self.mutation.read_back = MutationStep::Unknown;
@@ -771,9 +1197,12 @@ impl<P: ChargeControl> Worker<P> {
                 self.write_uncertain = Some(format!(
                     "BIOS write accepted; read-back unavailable: {error}"
                 ));
+                self.write_uncertain_code = Some(Code::BiosReadBackUnavailable);
                 self.inventory = None;
                 self.inventory_error = Some(error.to_string());
-                return Err(error).context("BIOS write accepted; read-back unavailable");
+                return Err(error)
+                    .context(Code::BiosReadBackUnavailable)
+                    .context("BIOS write accepted; read-back unavailable");
             }
         };
         let current = inventory
@@ -785,10 +1214,11 @@ impl<P: ChargeControl> Worker<P> {
             self.write_uncertain = Some(
                 "BIOS write accepted; requested value unconfirmed, may require restart".into(),
             );
+            self.write_uncertain_code = Some(Code::BiosReadBackMismatch);
             self.inventory = Some(inventory);
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "BIOS write accepted; requested value not confirmed (may need restart); no retry or rollback performed"
-            );
+            )).context(Code::BiosReadBackMismatch);
         }
         self.mutation.read_back = MutationStep::Succeeded;
         self.engine.set_features(charge_features(&inventory));
@@ -801,9 +1231,37 @@ impl<P: ChargeControl> Worker<P> {
 
     fn persist_settings(&mut self, settings: Settings) -> Result<()> {
         self.mutation.persistence = MutationStep::Failed;
-        (self.save_settings)(&settings)?;
+        if let Err(error) = (self.save_settings)(&settings).context(Code::SettingsSave) {
+            crate::log::detailed(
+                Level::Warn,
+                "settings.persist_failed",
+                format!("{error:#}"),
+                Some(format!("{:?}", Code::SettingsSave)),
+                None,
+                Some("error"),
+                serde_json::json!({
+                    "stop": settings.stop,
+                    "policy": format!("{:?}", settings.policy),
+                    "drain_window_minutes": settings.drain_window_minutes,
+                }),
+            );
+            return Err(error);
+        }
         self.settings = settings;
         self.mutation.persistence = MutationStep::Succeeded;
+        crate::log::detailed(
+            Level::Info,
+            "settings.persisted",
+            "settings persisted",
+            None,
+            None,
+            Some("ok"),
+            serde_json::json!({
+                "stop": self.settings.stop,
+                "policy": format!("{:?}", self.settings.policy),
+                "drain_window_minutes": self.settings.drain_window_minutes,
+            }),
+        );
         Ok(())
     }
 
@@ -815,18 +1273,58 @@ impl<P: ChargeControl> Worker<P> {
                     "Request completed; firmware success is reported only after read-back".into()
             }
             Err(error) => {
+                let code = diagnostic_code(&error);
+                self.mutation.code = Some(code);
+                self.last_error_code = Some(code);
                 let message = format!("{error:#}");
                 self.last_error = Some(message.clone());
                 self.mutation.message = message;
                 if self.mutation.persistence == MutationStep::NotAttempted
                     && self.mutation.firmware == MutationStep::NotAttempted
                 {
+                    crate::log::detailed(
+                        Level::Error,
+                        "service.mutation_rejected",
+                        self.mutation.message.clone(),
+                        Some(format!("{code:?}")),
+                        None,
+                        Some("error"),
+                        serde_json::json!({
+                            "completed": false,
+                            "persistence": format!("{:?}", self.mutation.persistence),
+                            "firmware": format!("{:?}", self.mutation.firmware),
+                            "read_back": format!("{:?}", self.mutation.read_back),
+                        }),
+                    );
                     return Response::Error {
                         message: self.mutation.message.clone(),
+                        code: Some(code),
                     };
                 }
             }
         }
+        crate::log::detailed(
+            if self.mutation.completed {
+                Level::Info
+            } else {
+                Level::Error
+            },
+            "service.mutation_result",
+            self.mutation.message.clone(),
+            self.mutation.code.map(|code| format!("{code:?}")),
+            None,
+            Some(if self.mutation.completed {
+                "ok"
+            } else {
+                "error"
+            }),
+            serde_json::json!({
+                "completed": self.mutation.completed,
+                "persistence": format!("{:?}", self.mutation.persistence),
+                "firmware": format!("{:?}", self.mutation.firmware),
+                "read_back": format!("{:?}", self.mutation.read_back),
+            }),
+        );
         Response::Mutation(self.mutation.clone())
     }
 
@@ -847,7 +1345,20 @@ impl<P: ChargeControl> Worker<P> {
         std::fs::create_dir_all(&dir)?;
         let stamp = now_ms();
         let path = dir.join(format!("diagnostics-{stamp}.json"));
+        let bytes_len = bytes.len();
         std::fs::write(&path, bytes)?;
+        crate::log::detailed(
+            Level::Info,
+            "service.diagnostics_exported",
+            "diagnostics bundle exported",
+            None,
+            None,
+            Some("ok"),
+            serde_json::json!({
+                "file": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+                "bytes": bytes_len,
+            }),
+        );
         Ok(path.to_string_lossy().to_string())
     }
 
@@ -860,6 +1371,22 @@ impl<P: ChargeControl> Worker<P> {
         if self.events.len() > 256 {
             self.events.remove(0);
         }
+    }
+}
+
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Status(_) => "get_status",
+        Command::Diagnostics(_) => "get_diagnostics",
+        Command::SetBand { .. } => "set_band",
+        Command::SetPolicy { .. } => "set_policy",
+        Command::SetDrainWindow { .. } => "set_drain_window",
+        Command::Resolve { .. } => "resolve_conflict",
+        Command::RestoreAuto { .. } => "restore_auto",
+        Command::ApplyOnce { .. } => "apply_once",
+        Command::SetBiosSetting { .. } => "set_bios_setting",
+        Command::Export { .. } => "export_diagnostics",
+        Command::Shutdown => "shutdown",
     }
 }
 
@@ -885,10 +1412,13 @@ fn spawn_worker_with<P: ChargeControl + 'static>(
         let mut worker = match initialize() {
             Ok(worker) => worker,
             Err(error) => {
-                let _ = ready_send.send(Err(format!("{error:#}")));
+                let message = format!("{error:#}");
+                crate::log::error("service.worker_init_failed", message.clone());
+                let _ = ready_send.send(Err(message));
                 return;
             }
         };
+        crate::log::info("service.worker_ready", "worker initialized and ready");
         if ready_send.send(Ok(())).is_err() || activate_receive.recv().is_err() {
             return;
         }
@@ -909,12 +1439,19 @@ fn spawn_worker_with<P: ChargeControl + 'static>(
 
             match receiver.recv_timeout(ticker.wait(Instant::now())) {
                 Ok(Command::Shutdown) => {
+                    crate::log::info("service.shutdown_received", "shutdown command received");
                     worker.flush();
                     break;
                 }
                 Ok(command) => worker.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    crate::log::warn(
+                        "service.worker_channel_disconnected",
+                        "command channel disconnected; worker loop ending",
+                    );
+                    break;
+                }
             }
         }
     });
@@ -929,7 +1466,11 @@ fn spawn_worker_with<P: ChargeControl + 'static>(
             let _ = handle.join();
             anyhow::bail!("worker initialization failed: {error}")
         }
-        Err(error) => anyhow::bail!("worker readiness unavailable: {error}"),
+        Err(error) => {
+            let message = format!("worker readiness unavailable: {error}");
+            crate::log::error("service.worker_readiness_timeout", message.clone());
+            anyhow::bail!("{message}")
+        }
     }
 }
 
@@ -937,7 +1478,11 @@ pub fn run_console(stop: u8, policy: BiosPolicy, apply: bool, once: bool) -> Res
     if apply {
         anyhow::bail!("console firmware writes are disabled; use the LocalSystem service");
     }
-    let settings = Settings { stop, policy };
+    let settings = Settings {
+        stop,
+        policy,
+        ..Settings::default()
+    };
     let mut worker = Worker::initialize(
         Provider::detect(),
         settings,
@@ -989,6 +1534,7 @@ fn now_ms() -> u64 {
 
 fn empty_mutation() -> MutationOutcome {
     MutationOutcome {
+        code: None,
         completed: false,
         persistence: MutationStep::NotAttempted,
         firmware: MutationStep::NotAttempted,
@@ -997,5 +1543,222 @@ fn empty_mutation() -> MutationOutcome {
     }
 }
 
+fn diagnostic_code(error: &anyhow::Error) -> Code {
+    use winbattery_core::provider::ProviderError;
+    let context = error.downcast_ref::<Code>().copied();
+    if context.is_some_and(|code| code != Code::FirmwareRead) {
+        return context.unwrap();
+    }
+    match error.downcast_ref::<ProviderError>() {
+        Some(ProviderError::Unavailable(_)) => Code::ProviderUnavailable,
+        Some(ProviderError::Read(_)) => Code::FirmwareRead,
+        Some(ProviderError::Write(_)) => Code::WriteUncertain,
+        Some(ProviderError::Inventory(_)) => Code::BiosInventory,
+        Some(ProviderError::Protocol(_)) => Code::FirmwareProtocol,
+        None => context.unwrap_or(Code::Internal),
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use winbattery_core::bios::BiosInventory;
+    use winbattery_core::health::HealthTelemetry;
+    use winbattery_core::provider::ProviderError;
+
+    struct HealthProvider {
+        health: Option<HealthTelemetry>,
+        reads: usize,
+        writes: Vec<ChargeMode>,
+        mode: ChargeMode,
+        fail_read: bool,
+    }
+
+    impl ChargeControl for HealthProvider {
+        fn probe(&mut self) -> Result<Capabilities, ProviderError> {
+            Ok(Capabilities {
+                provider: "test".into(),
+                supports_inhibit: true,
+                supports_auto: true,
+                requires_ac: false,
+                quirks: vec![],
+            })
+        }
+        fn read(&mut self) -> Result<ChargeState, ProviderError> {
+            if self.fail_read {
+                return Err(ProviderError::Read("test unavailable".into()));
+            }
+            Ok(ChargeState {
+                mode: self.mode,
+                percent: 90,
+                percent_known: true,
+                ac_online: true,
+                charging: false,
+                discharging: false,
+                charge_rate_mw: None,
+                remaining_seconds: None,
+                battery_temperature_celsius: None,
+                battery_temperature_read_at_ms: None,
+                remaining_mwh: None,
+                full_charge_mwh: None,
+                windows_code: None,
+                bios: None,
+                read_at_ms: now_ms(),
+            })
+        }
+        fn read_health(&mut self) -> Option<HealthTelemetry> {
+            self.reads += 1;
+            self.health.clone()
+        }
+        fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError> {
+            self.writes.push(mode);
+            self.mode = mode;
+            Ok(())
+        }
+        fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
+            Err(ProviderError::Inventory("test unavailable".into()))
+        }
+    }
+
+    fn worker() -> Worker<HealthProvider> {
+        Worker::initialize(
+            HealthProvider {
+                health: Some(HealthTelemetry {
+                    designed_capacity_mwh: Some(40_000),
+                    full_charge_capacity_mwh: Some(32_000),
+                    cycles: Some(181),
+                    read_at_ms: now_ms(),
+                }),
+                reads: 0,
+                writes: vec![],
+                mode: ChargeMode::Auto,
+                fail_read: false,
+            },
+            Settings {
+                stop: 80,
+                policy: BiosPolicy::Always,
+                ..Settings::default()
+            },
+            |_| Ok(()),
+            Store::disabled(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn old_status_json_has_unknown_health() {
+        let status: StatusSnapshot = serde_json::from_str(
+            r#"{
+            "protocol_version":3,"service_version":"test","provider":null,"state":null,
+            "band_stop":80,"band_resume":75,"policy":"always","effective":"monitor",
+            "conflict":{"state":"clear"},"bios_features":[],
+            "last_error":null,"updated_at_ms":1000
+        }"#,
+        )
+        .unwrap();
+        assert!(status.health.is_none());
+        let value = serde_json::to_value(status).unwrap();
+        assert_eq!(
+            value.get("drain_window_minutes"),
+            Some(&serde_json::json!(10))
+        );
+        assert_eq!(
+            value.get("idle_drain_percent_per_hour"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn health_cache_bounds_attempts_and_clears_failed_or_replaced_readings() {
+        let mut worker = worker();
+        let first = worker.provider.reads;
+        assert!(worker.status().health.is_some());
+        worker.tick(false).unwrap();
+        worker.tick(false).unwrap();
+        assert_eq!(worker.provider.reads, first);
+        worker.health_attempt_at_ms = None;
+        worker.provider.health = None;
+        worker.tick(false).unwrap();
+        assert!(worker.status().health.is_none());
+        assert_eq!(worker.provider.reads, first + 1);
+        assert!(worker.status().last_error.is_none());
+        worker.tick(false).unwrap();
+        assert_eq!(worker.provider.reads, first + 1);
+        worker.health_attempt_at_ms = None;
+        worker.provider.health = Some(HealthTelemetry {
+            designed_capacity_mwh: Some(50_000),
+            full_charge_capacity_mwh: Some(45_000),
+            cycles: None,
+            read_at_ms: now_ms(),
+        });
+        worker.tick(false).unwrap();
+        assert_eq!(worker.status().health.unwrap().percent(), Some(90.0));
+    }
+
+    #[test]
+    fn health_age_is_independent_and_never_changes_enforcement_evidence() {
+        let mut worker = worker();
+        worker.health.as_mut().unwrap().read_at_ms =
+            now_ms() - winbattery_core::health::MAX_AGE_MS - 1;
+        assert!(worker.status().health.is_none());
+        worker.provider.health = None;
+        worker.health_attempt_at_ms = None;
+        worker.tick(true).unwrap();
+        let status = worker.status();
+        assert!(status.health.is_none());
+        assert!(status.last_error.is_none());
+        assert_eq!(
+            status.effective,
+            winbattery_core::policy::EffectiveMode::Enforce
+        );
+        assert_eq!(status.state.unwrap().full_charge_mwh, None);
+        assert_eq!(worker.provider.writes, [ChargeMode::Inhibit]);
+    }
+
+    #[test]
+    fn health_stale_future_and_control_failure_clear_cached_measurements() {
+        let mut worker = worker();
+        for at in [
+            0,
+            now_ms() - winbattery_core::health::MAX_AGE_MS - 1,
+            now_ms() + 60_000,
+        ] {
+            worker.provider.health.as_mut().unwrap().read_at_ms = at;
+            worker.health_attempt_at_ms = None;
+            worker.tick(false).unwrap();
+            assert!(worker.status().health.is_none());
+            assert!(worker.status().last_error.is_none());
+        }
+        worker.provider.health.as_mut().unwrap().read_at_ms = now_ms();
+        worker.health_attempt_at_ms = None;
+        worker.tick(false).unwrap();
+        assert!(worker.status().health.is_some());
+        worker.provider.fail_read = true;
+        assert!(worker.tick(false).is_err());
+        assert!(worker.status().health.is_none());
+        assert!(worker.status().last_error.is_some());
+        assert!(worker.provider.writes.is_empty());
+    }
+
+    #[test]
+    fn health_cache_refreshes_at_its_age_bound_and_keeps_its_original_sample_time() {
+        let mut worker = worker();
+        let initial = worker.health.clone().unwrap();
+        let attempt = worker.health_attempt_at_ms.unwrap();
+        worker.refresh_health(attempt + HEALTH_REFRESH_MS - 1);
+        assert_eq!(worker.provider.reads, 1);
+        assert_eq!(
+            worker.health.as_ref().unwrap().read_at_ms,
+            initial.read_at_ms
+        );
+        worker.provider.health = None;
+        worker.refresh_health(attempt + HEALTH_REFRESH_MS);
+        assert_eq!(worker.provider.reads, 2);
+        assert!(worker.health.is_none());
+        worker.refresh_health(attempt + HEALTH_REFRESH_MS + 1);
+        assert_eq!(worker.provider.reads, 2);
+    }
+}

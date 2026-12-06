@@ -7,10 +7,11 @@
 #   .\build.ps1                 # build, tidy, restart what is stale
 #   .\build.ps1 -NoRestart      # build and tidy, leave the running programs
 #   .\build.ps1 -NoTidy         # plain build, leave everything alone
+#   .\build.ps1 -DevLogs        # dev-logs build; opens the log viewer console
 #   .\build.ps1 -Swap ...       # the elevated half, called by this script
 
 [CmdletBinding()]
-param([switch]$NoTidy, [switch]$NoRestart, [switch]$Swap, [switch]$SwapApp, [switch]$SwapService, [string]$Root)
+param([switch]$NoTidy, [switch]$NoRestart, [switch]$DevLogs, [switch]$Swap, [switch]$SwapApp, [switch]$SwapService, [string]$Root)
 
 $ErrorActionPreference = 'Stop'
 
@@ -20,6 +21,11 @@ if ($Swap) {
         Get-Process winbattery-app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 700
     }
+    # The dev log console holds its own image open. It is a viewer, not part of
+    # the product's service path, so stopping it never touches app or service;
+    # it only releases the file a fresh build must replace.
+    Get-Process winbattery-devlog -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
     # Stop the service before the sweep: its image is the one a previous build
     # renamed aside, and a running process keeps that copy undeletable.
     $service = Get-Service WinBattery -ErrorAction SilentlyContinue
@@ -33,6 +39,9 @@ if ($Swap) {
     }
     Get-ChildItem $release -Filter 'bg-*.exe' -File -ErrorAction SilentlyContinue |
         Where-Object { @('winbattery-app.exe', 'winbattery-service.exe') -notcontains $_.Name } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    # Stale viewer copies are never running once the viewer is stopped above.
+    Get-ChildItem $release -Filter 'winbattery-devlog.stale-*.exe' -File -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
     if ($SwapService -and $wasRunning) {
         sc.exe start WinBattery | Out-Null
@@ -49,6 +58,9 @@ $root = $PSCommandPath | Split-Path -Parent
 Set-Location $root
 $release = Join-Path $root 'target\release'
 $keep = @('winbattery-app.exe', 'winbattery-service.exe')
+# Every image cargo must rewrite; the viewer is not restarted with the product,
+# but it still has to be moved aside when a running console holds it open.
+$replaceable = @('winbattery-app.exe', 'winbattery-service.exe', 'winbattery-devlog.exe')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 function Get-Hash($path) {
@@ -127,7 +139,11 @@ foreach ($name in $keep) { $before[$name] = Get-Hash (Join-Path $release $name) 
 function Invoke-Build {
     $stdout = Join-Path $env:TEMP 'bg-build.out'
     $stderr = Join-Path $env:TEMP 'bg-build.err'
-    $run = Start-Process cargo -ArgumentList 'build', '--release' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $buildArgs = @('build', '--release')
+    if ($DevLogs) {
+        $buildArgs += @('-p', 'winbattery-app', '-p', 'winbattery-service', '--features', 'winbattery-app/dev-logs,winbattery-service/dev-logs')
+    }
+    $run = Start-Process cargo -ArgumentList $buildArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $text = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content $stderr -Raw -ErrorAction SilentlyContinue)
     return @{ Code = $run.ExitCode; Text = $text }
 }
@@ -136,7 +152,7 @@ $attempt = Invoke-Build
 $code = $attempt.Code
 if ($code -ne 0 -and $attempt.Text -match 'failed to remove file|Access is denied') {
     $lockedHit = $false
-    foreach ($name in $keep) { if (Move-LockedAside $name) { $lockedHit = $true } }
+    foreach ($name in $replaceable) { if (Move-LockedAside $name) { $lockedHit = $true } }
     if ($lockedHit) {
         $attempt = Invoke-Build
         $code = $attempt.Code
@@ -178,6 +194,16 @@ if ($restartApp -or $restartService) {
         } else {
             Write-Host 'elevation was declined, the running programs still use the previous build'
         }
+    }
+}
+
+if ($DevLogs) {
+    $viewer = Join-Path $release 'winbattery-devlog.exe'
+    if (Test-Path -LiteralPath $viewer) {
+        Start-Process -FilePath $viewer | Out-Null
+        Write-Host 'development log console opened (closing it does not stop the app or service)'
+    } else {
+        Write-Host 'development log viewer was not built; the app opens it on start when present'
     }
 }
 

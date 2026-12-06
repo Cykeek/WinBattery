@@ -5,12 +5,15 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use winbattery_core::band::{MAX_STOP, MIN_STOP};
 use winbattery_core::policy::BiosPolicy;
+use winbattery_core::rate::{DRAIN_WINDOWS_MINUTES, default_drain_window_minutes};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
     pub stop: u8,
     #[serde(default)]
     pub policy: BiosPolicy,
+    #[serde(default = "default_drain_window_minutes")]
+    pub drain_window_minutes: u8,
 }
 
 impl Default for Settings {
@@ -18,6 +21,7 @@ impl Default for Settings {
         Self {
             stop: 80,
             policy: BiosPolicy::Automatic,
+            drain_window_minutes: default_drain_window_minutes(),
         }
     }
 }
@@ -226,6 +230,12 @@ fn load_from(path: &Path) -> std::io::Result<Settings> {
     // The band tightened to 80..=95. A file written by an older build must not
     // stop the worker from starting, so the stored value is clamped on read.
     settings.stop = settings.stop.clamp(MIN_STOP, MAX_STOP);
+    if !DRAIN_WINDOWS_MINUTES.contains(&settings.drain_window_minutes) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "drain window must be 3, 5, 10, or 15 minutes",
+        ));
+    }
     Ok(settings)
 }
 
@@ -234,6 +244,12 @@ pub fn save(settings: &Settings) -> std::io::Result<()> {
 }
 
 fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if !DRAIN_WINDOWS_MINUTES.contains(&settings.drain_window_minutes) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "drain window must be 3, 5, 10, or 15 minutes",
+        ));
+    }
     if !(MIN_STOP..=MAX_STOP).contains(&settings.stop) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -300,6 +316,54 @@ mod tests {
     }
 
     #[test]
+    fn drain_window_defaults_for_legacy_settings_and_rejects_invalid_saved_values() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        fs::write(&path, br#"{"stop":85}"#).unwrap();
+        let value = serde_json::to_value(load_from(&path).unwrap()).unwrap();
+        assert_eq!(
+            value.get("drain_window_minutes"),
+            Some(&serde_json::json!(10))
+        );
+        for minutes in [0, 1, 4, 9, 11, 16, 255] {
+            fs::write(
+                &path,
+                format!(r#"{{"stop":85,"drain_window_minutes":{minutes}}}"#),
+            )
+            .unwrap();
+            assert_eq!(load_from(&path).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drain_window_persistence_round_trips_and_invalid_saves_leave_bytes_intact() {
+        let dir = folder();
+        let path = dir.join("settings.json");
+        for minutes in [3, 5, 10, 15] {
+            let settings = Settings {
+                drain_window_minutes: minutes,
+                ..Settings::default()
+            };
+            save_to(&path, &settings).unwrap();
+            assert_eq!(load_from(&path).unwrap().drain_window_minutes, minutes);
+        }
+        let before = fs::read(&path).unwrap();
+        for minutes in [0, 2, 4, 9, 16, 255] {
+            let settings = Settings {
+                drain_window_minutes: minutes,
+                ..Settings::default()
+            };
+            assert_eq!(
+                save_to(&path, &settings).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn persistence_invalid_settings_are_an_error_not_defaults() {
         let dir = folder();
         let path = dir.join("settings.json");
@@ -326,6 +390,7 @@ mod tests {
             &Settings {
                 stop: MAX_STOP,
                 policy: BiosPolicy::MonitorOnly,
+                ..Settings::default()
             },
         )
         .unwrap();

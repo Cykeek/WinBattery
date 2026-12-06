@@ -36,7 +36,10 @@ fn require_completed_mutation(response: &Response) -> io::Result<()> {
             "mutation incomplete: {}",
             outcome.message
         ))),
-        Response::Error { message } => Err(io::Error::other(message.clone())),
+        Response::Error { message, code } => Err(io::Error::other(format!(
+            "{}: {message}",
+            code.unwrap_or(winbattery_core::error_codes::DiagnosticCode::Internal)
+        ))),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "mutation response missing completed outcome",
@@ -47,7 +50,10 @@ fn require_completed_mutation(response: &Response) -> io::Result<()> {
 fn require_protocol(response: Response) -> io::Result<()> {
     match response {
         Response::Status(status) => require_protocol_version(status.protocol_version),
-        Response::Error { message } => Err(io::Error::other(message)),
+        Response::Error { message, code } => Err(io::Error::other(format!(
+            "{}: {message}",
+            code.unwrap_or(winbattery_core::error_codes::DiagnosticCode::Internal)
+        ))),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid status response",
@@ -71,6 +77,7 @@ fn is_mutation(request: &Request) -> bool {
         request,
         Request::SetBand { .. }
             | Request::SetPolicy { .. }
+            | Request::SetDrainWindow { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
             | Request::ApplyOnce
@@ -169,6 +176,7 @@ mod tests {
 
     #[test]
     fn mutation_requests_are_version_gated() {
+        assert!(is_mutation(&Request::SetDrainWindow { minutes: 10 }));
         assert!(is_mutation(&Request::ApplyOnce));
         assert!(is_mutation(&Request::SetBiosSetting {
             id: "setting".into(),
@@ -194,11 +202,13 @@ mod tests {
         assert!(require_completed_mutation(&Response::Ok).is_err());
         assert!(
             require_completed_mutation(&Response::Error {
+                code: None,
                 message: "injected rejection".into(),
             })
             .is_err()
         );
         let mut outcome = winbattery_core::ipc::MutationOutcome {
+            code: None,
             completed: false,
             persistence: winbattery_core::ipc::MutationStep::Succeeded,
             firmware: winbattery_core::ipc::MutationStep::Unknown,

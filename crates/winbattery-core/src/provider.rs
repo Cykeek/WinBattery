@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::bios::BiosInventory;
 use crate::charge::{ChargeMode, ChargeState};
+use crate::health::HealthTelemetry;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -19,6 +20,10 @@ pub struct Capabilities {
 pub trait ChargeControl {
     fn probe(&mut self) -> Result<Capabilities, ProviderError>;
     fn read(&mut self) -> Result<ChargeState, ProviderError>;
+    /// Read optional health evidence without changing charge-control availability or errors.
+    fn read_health(&mut self) -> Option<HealthTelemetry> {
+        None
+    }
     /// Submit a mode; the serialized service independently verifies read-back.
     fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError>;
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError>;
@@ -27,11 +32,19 @@ pub trait ChargeControl {
         _id: &str,
         _expected_current: &str,
         _value: &str,
-    ) -> Result<(), ProviderError> {
-        Err(ProviderError::Unavailable(
+    ) -> Result<(), BiosWriteError> {
+        Err(BiosWriteError::NotSubmitted(ProviderError::Unavailable(
             "BIOS editing is not supported by this provider".into(),
-        ))
+        )))
     }
+}
+
+#[derive(Debug, Error)]
+pub enum BiosWriteError {
+    #[error("BIOS write was not submitted: {0}")]
+    NotSubmitted(#[source] ProviderError),
+    #[error("BIOS write was submitted; its outcome may be unknown: {0}")]
+    Submitted(#[source] ProviderError),
 }
 
 #[derive(Debug, Error)]

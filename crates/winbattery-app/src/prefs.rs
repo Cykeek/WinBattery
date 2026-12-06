@@ -29,27 +29,69 @@ fn path() -> Option<PathBuf> {
 
 pub fn load_exit_behavior() -> ExitBehavior {
     let Some(path) = path() else {
+        crate::log::warn(
+            "app.prefs_unavailable",
+            "LOCALAPPDATA is not set; using default exit behaviour",
+        );
         return ExitBehavior::default();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ExitBehavior::default();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ExitBehavior::default();
+        }
+        Err(error) => {
+            crate::log::warn(
+                "app.prefs_read_failed",
+                format!("could not read app preferences ({error}); using default exit behaviour"),
+            );
+            return ExitBehavior::default();
+        }
     };
-    serde_json::from_str::<AppPrefs>(&text)
-        .map(|prefs| prefs.exit_behavior)
-        .unwrap_or_default()
+    match serde_json::from_str::<AppPrefs>(&text) {
+        Ok(prefs) => prefs.exit_behavior,
+        Err(error) => {
+            crate::log::warn(
+                "app.prefs_parse_failed",
+                format!("app preferences did not parse ({error}); using default exit behaviour"),
+            );
+            ExitBehavior::default()
+        }
+    }
 }
 
-pub fn save_exit_behavior(behavior: ExitBehavior) {
+pub fn save_exit_behavior(behavior: ExitBehavior) -> bool {
     let Some(path) = path() else {
-        return;
+        crate::log::warn(
+            "app.prefs_save_failed",
+            "LOCALAPPDATA is not set; exit behaviour not saved",
+        );
+        return false;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        crate::log::warn(
+            "app.prefs_save_failed",
+            format!("could not create preferences directory ({error})"),
+        );
+        return false;
     }
     let prefs = AppPrefs {
         exit_behavior: behavior,
     };
-    if let Ok(text) = serde_json::to_string_pretty(&prefs) {
-        let _ = std::fs::write(&path, text);
+    let Ok(text) = serde_json::to_string_pretty(&prefs) else {
+        crate::log::warn("app.prefs_save_failed", "app preferences did not serialize");
+        return false;
+    };
+    match std::fs::write(&path, text) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::log::warn(
+                "app.prefs_save_failed",
+                format!("could not write app preferences ({error})"),
+            );
+            false
+        }
     }
 }

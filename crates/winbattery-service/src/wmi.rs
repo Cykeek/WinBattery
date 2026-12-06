@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use windows::Win32::System::Com::{
@@ -143,28 +144,42 @@ impl WmiConnection {
     }
 
     pub fn query(&self, wql: &str) -> Result<Vec<WmiObject>, WmiError> {
-        let enumerator: IEnumWbemClassObject = unsafe {
+        let enumerator = self.query_enumerator(wql)?;
+        Self::collect_until(enumerator, Instant::now() + Duration::from_secs(3))
+    }
+
+    pub fn query_until(&self, wql: &str, deadline: Instant) -> Result<Vec<WmiObject>, WmiError> {
+        query_remaining_ms(deadline, Instant::now())?;
+        let enumerator = self.query_enumerator(wql);
+        query_remaining_ms(deadline, Instant::now())?;
+        Self::collect_until(enumerator?, deadline)
+    }
+
+    fn query_enumerator(&self, wql: &str) -> Result<IEnumWbemClassObject, WmiError> {
+        Ok(unsafe {
             self.services.ExecQuery(
                 &BSTR::from("WQL"),
                 &BSTR::from(wql),
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
                 None::<&IWbemContext>,
             )?
-        };
+        })
+    }
 
+    fn collect_until(
+        enumerator: IEnumWbemClassObject,
+        deadline: Instant,
+    ) -> Result<Vec<WmiObject>, WmiError> {
         let mut result = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if std::time::Instant::now() >= deadline || result.len() >= 2048 {
+            if result.len() >= 2048 {
                 return Err(WmiError::Limit);
             }
             let mut objects = [None];
             let mut returned = 0u32;
-            let remaining = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32;
+            let remaining = query_remaining_ms(deadline, Instant::now())?;
             let status = unsafe { enumerator.Next(remaining, &mut objects, &mut returned) };
+            query_remaining_ms(deadline, Instant::now())?;
             status.ok()?;
             if status.0 == WBEM_S_TIMEDOUT.0 {
                 return Err(WmiError::Limit);
@@ -204,6 +219,15 @@ impl WmiConnection {
             out.ok_or(WmiError::NoOutput)?
         };
         Ok(WmiObject::new(out))
+    }
+}
+
+fn query_remaining_ms(deadline: Instant, now: Instant) -> Result<i32, WmiError> {
+    let remaining = deadline.saturating_duration_since(now).as_millis();
+    if remaining == 0 {
+        Err(WmiError::Limit)
+    } else {
+        Ok(remaining.min(i32::MAX as u128) as i32)
     }
 }
 
@@ -455,6 +479,27 @@ fn array_length(lower: i32, upper: i32) -> Result<usize, WmiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_deadline_is_shared_and_exhausted_budget_never_becomes_a_wait() {
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_millis(200);
+        assert_eq!(query_remaining_ms(deadline, now).unwrap(), 200);
+        assert_eq!(
+            query_remaining_ms(deadline, now + std::time::Duration::from_millis(150)).unwrap(),
+            50
+        );
+        for at in [deadline, deadline + std::time::Duration::from_secs(1)] {
+            assert!(matches!(
+                query_remaining_ms(deadline, at),
+                Err(WmiError::Limit)
+            ));
+        }
+        assert!(matches!(
+            query_remaining_ms(deadline, deadline - std::time::Duration::from_micros(500)),
+            Err(WmiError::Limit)
+        ));
+    }
 
     #[test]
     fn firmware_array_bounds_cannot_overflow_or_exceed_budget() {

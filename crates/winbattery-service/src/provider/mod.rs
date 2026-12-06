@@ -4,7 +4,8 @@ pub use hp::HpProvider;
 
 use winbattery_core::bios::BiosInventory;
 use winbattery_core::charge::{ChargeMode, ChargeState};
-use winbattery_core::provider::{Capabilities, ChargeControl, ProviderError};
+use winbattery_core::health::HealthTelemetry;
+use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, ProviderError};
 
 pub enum Provider {
     Hp(Box<HpProvider>),
@@ -15,7 +16,13 @@ impl Provider {
     pub fn detect() -> Self {
         match HpProvider::new() {
             Ok(provider) => Self::Hp(Box::new(provider)),
-            Err(error) => Self::Unsupported(error.to_string()),
+            Err(error) => {
+                crate::log::warn(
+                    "provider.detection_failed",
+                    format!("no verified charge-control provider: {error}"),
+                );
+                Self::Unsupported(error.to_string())
+            }
         }
     }
 }
@@ -48,6 +55,13 @@ impl ChargeControl for Provider {
         }
     }
 
+    fn read_health(&mut self) -> Option<HealthTelemetry> {
+        match self {
+            Self::Hp(provider) => provider.read_health(),
+            Self::Unsupported(_) => None,
+        }
+    }
+
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
         match self {
             Self::Hp(provider) => provider.read_inventory(),
@@ -60,10 +74,12 @@ impl ChargeControl for Provider {
         id: &str,
         expected_current: &str,
         value: &str,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<(), BiosWriteError> {
         match self {
             Self::Hp(provider) => provider.write_bios_setting(id, expected_current, value),
-            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+            Self::Unsupported(reason) => Err(BiosWriteError::NotSubmitted(
+                ProviderError::Unavailable(reason.clone()),
+            )),
         }
     }
 }

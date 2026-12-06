@@ -5,6 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dev-logs = []
+
+[[bin]]
+name = "winbattery-devlog"
+path = "src/bin/winbattery-devlog.rs"
+required-features = ["dev-logs"]
+
 [dependencies]
 winbattery-core = { path = "../winbattery-core" }
 anyhow.workspace = true

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use winbattery_core::devlog::Level;
+use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
 use winbattery_core::ipc::{Request, Response};
 
 const SERVICE_NAME: &str = "WinBattery";
@@ -22,41 +24,115 @@ pub enum Startup {
     Starting,
     Ready,
     /// The service could not be installed or started; nothing is listening.
-    Failed(String),
+    Failed(DiagnosticError),
+    Stopped(DiagnosticError),
     /// The service is registered and running, but it is not answering. The
     /// difference matters: one is a missing service, the other a broken one,
     /// and the window must not claim the first when it means the second.
-    Unresponsive(String),
+    Unresponsive(DiagnosticError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceState {
+    Stopped,
+    Running,
 }
 
 pub fn ensure_service() -> Startup {
+    crate::log::info("bootstrap.ensure_service", "ensuring service at startup");
     // Before the pipe is consulted: a build that changed the service binary
     // must reach SCM and the running process, or the window would draw numbers
     // from the previous build with no sign that it is doing so.
     if let Err(error) = refresh_image() {
-        return Startup::Failed(error);
+        crate::log::detailed(
+            Level::Error,
+            "bootstrap.image_failed",
+            error.clone(),
+            Some(format!("{:?}", DiagnosticCode::ServiceImage)),
+            None,
+            Some("error"),
+            serde_json::Value::Null,
+        );
+        return classify_lifecycle_failure(
+            DiagnosticError::new(DiagnosticCode::ServiceImage, error),
+            Startup::Failed,
+        );
     }
 
     if pipe_answers(Duration::from_millis(700)) {
+        crate::log::detailed(
+            Level::Info,
+            "bootstrap.pipe_ready",
+            "service pipe answered immediately",
+            None,
+            None,
+            Some("ready"),
+            serde_json::json!({"stage": "initial"}),
+        );
         return Startup::Ready;
     }
 
     if let Err(error) = ensure_registered_for_this_launch() {
-        return Startup::Failed(error);
+        crate::log::detailed(
+            Level::Error,
+            "bootstrap.registration_failed",
+            error.clone(),
+            Some(format!("{:?}", DiagnosticCode::ServiceRegistration)),
+            None,
+            Some("error"),
+            serde_json::Value::Null,
+        );
+        return classify_lifecycle_failure(
+            DiagnosticError::new(DiagnosticCode::ServiceRegistration, error),
+            Startup::Failed,
+        );
     }
 
     // A service that already runs needs no start, and starting it needs a
     // privilege the window does not need just to read a running service.
     let mut running = service_running();
+    crate::log::detailed(
+        Level::Info,
+        "bootstrap.service_state",
+        "checked whether the service is already running",
+        None,
+        None,
+        None,
+        serde_json::json!({"running": running}),
+    );
     if running && let Err(error) = restart_if_stale() {
-        return Startup::Unresponsive(error);
+        crate::log::detailed(
+            Level::Warn,
+            "bootstrap.restart_failed",
+            error.clone(),
+            Some(format!("{:?}", DiagnosticCode::ServiceRestart)),
+            None,
+            Some("error"),
+            serde_json::Value::Null,
+        );
+        return classify_lifecycle_failure(
+            DiagnosticError::new(DiagnosticCode::ServiceRestart, error),
+            Startup::Unresponsive,
+        );
     }
     if running {
         // The restart either replaced the running image or left it alone.
         running = service_running();
     }
     if !running && let Err(error) = start_service() {
-        return Startup::Failed(error);
+        crate::log::detailed(
+            Level::Error,
+            "bootstrap.start_failed",
+            error.clone(),
+            Some(format!("{:?}", DiagnosticCode::ServiceStart)),
+            None,
+            Some("error"),
+            serde_json::Value::Null,
+        );
+        return classify_lifecycle_failure(
+            DiagnosticError::new(DiagnosticCode::ServiceStart, error),
+            Startup::Failed,
+        );
     }
 
     // A service that was already up has had its chance: it either answers now
@@ -67,16 +143,84 @@ pub fn ensure_service() -> Startup {
         PIPE_WAIT
     };
     if pipe_answers(window) {
+        crate::log::detailed(
+            Level::Info,
+            "bootstrap.ready",
+            "service pipe answered after lifecycle check",
+            None,
+            Some(window.as_millis() as u64),
+            Some("ready"),
+            serde_json::json!({"running": running, "waited_ms": window.as_millis() as u64}),
+        );
         Startup::Ready
     } else if running {
-        Startup::Unresponsive(
-            "The service is running, but it did not answer the window.".to_string(),
-        )
+        let message = "The service is running, but it did not answer the window.".to_string();
+        crate::log::detailed(
+            Level::Error,
+            "bootstrap.unresponsive",
+            message.clone(),
+            Some(format!("{:?}", DiagnosticCode::RequestTimeout)),
+            Some(window.as_millis() as u64),
+            Some("error"),
+            serde_json::json!({"running": running, "waited_ms": window.as_millis() as u64}),
+        );
+        Startup::Unresponsive(DiagnosticError::new(
+            DiagnosticCode::RequestTimeout,
+            message,
+        ))
     } else {
-        Startup::Unresponsive(format!(
+        let message = format!(
             "The service started but the pipe did not answer within {} seconds.",
             PIPE_WAIT.as_secs()
+        );
+        crate::log::detailed(
+            Level::Error,
+            "bootstrap.unresponsive",
+            message.clone(),
+            Some(format!("{:?}", DiagnosticCode::RequestTimeout)),
+            Some(window.as_millis() as u64),
+            Some("error"),
+            serde_json::json!({"running": running, "waited_ms": window.as_millis() as u64}),
+        );
+        Startup::Unresponsive(DiagnosticError::new(
+            DiagnosticCode::RequestTimeout,
+            message,
         ))
+    }
+}
+
+fn classify_service_state(text: &str) -> Option<ServiceState> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("STATE") {
+            return None;
+        }
+        fields.find_map(|field| match field {
+            "STOPPED" => Some(ServiceState::Stopped),
+            "RUNNING" => Some(ServiceState::Running),
+            _ => None,
+        })
+    })
+}
+
+fn service_stopped_after_failure() -> bool {
+    let Ok(output) = sc(&["query", SERVICE_NAME]) else {
+        return false;
+    };
+    matches!(
+        classify_service_state(&sc_text(&output)),
+        Some(ServiceState::Stopped)
+    )
+}
+
+fn classify_lifecycle_failure(
+    error: DiagnosticError,
+    fallback: fn(DiagnosticError) -> Startup,
+) -> Startup {
+    if service_stopped_after_failure() {
+        Startup::Stopped(error)
+    } else {
+        fallback(error)
     }
 }
 
@@ -86,7 +230,10 @@ fn service_running() -> bool {
     let Ok(output) = sc(&["query", SERVICE_NAME]) else {
         return false;
     };
-    sc_text(&output).contains("RUNNING")
+    matches!(
+        classify_service_state(&sc_text(&output)),
+        Some(ServiceState::Running)
+    )
 }
 
 /// An installed service keeps the image it started with. After an upgrade the
@@ -158,6 +305,11 @@ fn process_started_at(pid: u32) -> Option<std::time::SystemTime> {
         return None;
     }
     Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds - EPOCH_DIFFERENCE))
+}
+
+pub fn service_started_at() -> Option<std::time::SystemTime> {
+    let pid = service_pid()?;
+    process_started_at(pid)
 }
 
 fn pipe_answers(window: Duration) -> bool {
@@ -461,13 +613,30 @@ fn ensure_registered_for_this_launch() -> Result<(), String> {
 /// prompt) keeps the service it has and never installs from the writable folder.
 fn refresh_image() -> Result<(), String> {
     if !can_manage_services() {
+        crate::log::debug(
+            "bootstrap.image_skipped",
+            "not able to manage services; keeping the existing registration",
+        );
         return Ok(());
     }
     let source = shipped_service()?;
     let staged = staged_service()?;
     let changed = stage(&staged, &source)?;
+    crate::log::detailed(
+        Level::Info,
+        "bootstrap.image_staged",
+        "service image staged into protected location",
+        None,
+        None,
+        Some(if changed { "updated" } else { "unchanged" }),
+        serde_json::json!({"changed": changed}),
+    );
     ensure_registered(&staged)?;
     if changed && service_running() {
+        crate::log::info(
+            "bootstrap.image_restart",
+            "staged service image changed; restarting the service",
+        );
         restart_service()?;
     }
     Ok(())
@@ -528,15 +697,23 @@ fn restart_service() -> Result<(), String> {
     let stopped = Instant::now() + Duration::from_secs(15);
     while service_running() {
         if Instant::now() >= stopped {
-            return Err("The service did not stop for this update.".to_string());
+            let message = "The service did not stop for this update.".to_string();
+            crate::log::warn("bootstrap.restart_stop_timeout", message.clone());
+            return Err(message);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     if let Err(error) = start_service() {
+        crate::log::error(
+            "bootstrap.restart_start_failed",
+            format!("the updated service did not start: {error}"),
+        );
         return Err(format!("The updated service did not start: {error}"));
     }
     if !pipe_answers(PIPE_WAIT) {
-        return Err("The updated service started but did not answer.".to_string());
+        let message = "The updated service started but did not answer.".to_string();
+        crate::log::error("bootstrap.restart_unresponsive", message.clone());
+        return Err(message);
     }
     Ok(())
 }
@@ -601,7 +778,21 @@ fn relaunch_elevated() -> bool {
         )
     };
     // ShellExecuteW reports success as a value greater than 32.
-    started.0 as usize > 32
+    let accepted = started.0 as usize > 32;
+    crate::log::detailed(
+        if accepted { Level::Info } else { Level::Warn },
+        "bootstrap.elevation_prompt",
+        if accepted {
+            "elevated copy launched"
+        } else {
+            "elevated relaunch was not started"
+        },
+        None,
+        None,
+        Some(if accepted { "accepted" } else { "not_started" }),
+        serde_json::json!({"shell_execute_result": started.0 as isize}),
+    );
+    accepted
 }
 
 /// True when this process already holds the rights the service needs, or when
@@ -754,6 +945,32 @@ mod tests {
                 "{untrusted}"
             );
         }
+    }
+
+    #[test]
+    fn service_state_requires_an_explicit_stopped_or_running_field() {
+        assert_eq!(
+            classify_service_state(
+                "SERVICE_NAME: WinBattery\n        STATE              : 1  STOPPED\n"
+            ),
+            Some(ServiceState::Stopped)
+        );
+        assert_eq!(
+            classify_service_state(
+                "SERVICE_NAME: WinBattery\n        STATE              : 4  RUNNING\n"
+            ),
+            Some(ServiceState::Running)
+        );
+        assert_eq!(
+            classify_service_state("[SC] OpenService FAILED 1060\n"),
+            None
+        );
+        assert_eq!(
+            classify_service_state(
+                "SERVICE_NAME: WinBattery\n        STATUS             : unknown\n"
+            ),
+            None
+        );
     }
 
     #[test]

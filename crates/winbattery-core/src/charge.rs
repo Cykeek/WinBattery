@@ -45,6 +45,12 @@ pub struct ChargeState {
     #[serde(default)]
     pub discharging: bool,
     pub charge_rate_mw: Option<i32>,
+    #[serde(default)]
+    pub remaining_seconds: Option<u32>,
+    #[serde(default)]
+    pub battery_temperature_celsius: Option<f32>,
+    #[serde(default)]
+    pub battery_temperature_read_at_ms: Option<u64>,
     /// Remaining capacity in the unit the battery class reports, and its full
     /// capacity when the class exposes one. The integer percent is too coarse
     /// to measure a slow charge; these are what the trend uses.
@@ -74,11 +80,27 @@ impl ChargeState {
             charging: false,
             discharging: false,
             charge_rate_mw: None,
+            remaining_seconds: None,
+            battery_temperature_celsius: None,
+            battery_temperature_read_at_ms: None,
             remaining_mwh: None,
             full_charge_mwh: None,
             windows_code: None,
             bios: None,
             read_at_ms: now_ms,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_battery_has_no_temperature_or_sensor_timestamp() {
+        let state = ChargeState::unknown(20_000);
+        assert_eq!(state.battery_temperature_celsius, None);
+        assert_eq!(state.battery_temperature_read_at_ms, None);
+        assert_eq!(state.read_at_ms, 20_000);
     }
 }

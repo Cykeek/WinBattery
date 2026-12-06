@@ -9,6 +9,8 @@ lower, reducing time spent at a high state of charge.
 
 ## Safety model
 
+For diagnostic codes, causes, safe recovery, and maintenance rules, see [Troubleshooting codes](ERROR_CODES.md).
+
 - The UI never writes firmware. A LocalSystem Windows service owns the provider
   and the enforcement loop; the app talks to it over a named pipe.
 - The app asks for elevation when it launches and installs the service itself: it
@@ -159,6 +161,33 @@ winbattery-service --client export         # write a redacted diagnostics bundle
 ```
 
 The service log is at `C:\ProgramData\WinBattery\service.log`.
+
+### Development logs
+
+While the project is in development, `.\build.ps1 -DevLogs` builds a
+`dev-logs` variant of both binaries and opens a console viewer
+(`winbattery-devlog.exe`). The app also opens that viewer on start in
+dev-logs builds. Closing the console exits only the viewer; the app and
+service keep running, and the viewer can be relaunched at any time.
+
+Structured one-line JSON events (timestamp, source, level, event, operation,
+duration, outcome, diagnostic code, and allowlisted fields) are appended to:
+
+- App: `%LOCALAPPDATA%\WinBattery\app-dev.log`
+- Service: `C:\ProgramData\WinBattery\service-dev.log`
+
+Both files rotate at 10 MiB into five generations. Coverage includes app and
+service lifecycles, elevation and staging, pipe requests with raw OS errors
+and timings, sensor reads (power, temperature with named failure reasons,
+health, drain and rate state), charging-flow changes, settings persistence,
+firmware mutation outcomes, notifications, and panics. Logging is queued on
+a bounded channel so it never blocks enforcement; queue overflows are
+reported as `log.dropped` events. Logs never contain credentials, tokens,
+usernames, or BIOS setting values. Normal builds without `-DevLogs` keep the
+original plain service log only.
+
+The viewer honors `WINBATTERY_APP_LOG` and `WINBATTERY_SERVICE_LOG` path
+overrides.
 
 ## Current scope
 

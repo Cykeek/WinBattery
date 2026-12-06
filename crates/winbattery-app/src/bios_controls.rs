@@ -17,6 +17,7 @@ pub(crate) struct PendingEdit {
 
 pub(crate) fn mutation_error(outcome: &MutationOutcome) -> Option<String> {
     (!outcome.completed
+        || outcome.code.is_some()
         || [outcome.persistence, outcome.firmware, outcome.read_back]
             .iter()
             .any(|step| matches!(step, MutationStep::Failed | MutationStep::Unknown)))
@@ -25,12 +26,31 @@ pub(crate) fn mutation_error(outcome: &MutationOutcome) -> Option<String> {
 
 pub(crate) fn unknown_outcome(message: String) -> MutationOutcome {
     MutationOutcome {
+        code: Some(winbattery_core::error_codes::DiagnosticCode::OutcomeUnknown),
         completed: false,
         persistence: MutationStep::Unknown,
         firmware: MutationStep::Unknown,
         read_back: MutationStep::Unknown,
         message,
     }
+}
+
+pub(crate) fn rejected_outcome(
+    code: winbattery_core::error_codes::DiagnosticCode,
+    message: String,
+) -> MutationOutcome {
+    use winbattery_core::error_codes::DiagnosticCode as Code;
+    let mut outcome = unknown_outcome(message);
+    outcome.code = Some(code);
+    if !matches!(
+        code,
+        Code::WorkerTimeout | Code::WorkerDropped | Code::Internal
+    ) {
+        outcome.persistence = MutationStep::NotAttempted;
+        outcome.firmware = MutationStep::NotAttempted;
+        outcome.read_back = MutationStep::NotAttempted;
+    }
+    outcome
 }
 
 fn step_name(step: MutationStep) -> &'static str {
@@ -49,6 +69,9 @@ pub(crate) fn outcome_card(outcome: &MutationOutcome, p: Palette) -> Div {
             .flex_col()
             .gap_2()
             .child(txt("Last change", 14, p.text).font_weight(FontWeight::MEDIUM))
+            .when_some(outcome.code, |this, code| {
+                this.child(txt(format!("Error code {code}"), 12, p.danger))
+            })
             .child(txt(
                 outcome.message.clone(),
                 12,
@@ -365,12 +388,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_latched_refusal_does_not_make_this_request_unknown() {
+        use winbattery_core::error_codes::DiagnosticCode as Code;
+        let outcome =
+            rejected_outcome(Code::WriteUncertain, "prior write remains uncertain".into());
+        assert_eq!(outcome.code, Some(Code::WriteUncertain));
+        assert_eq!(outcome.persistence, MutationStep::NotAttempted);
+        assert_eq!(outcome.firmware, MutationStep::NotAttempted);
+        assert_eq!(outcome.read_back, MutationStep::NotAttempted);
+        assert_eq!(
+            rejected_outcome(Code::WorkerTimeout, "reply late".into()).firmware,
+            MutationStep::Unknown
+        );
+    }
+
+    #[test]
     fn partial_or_unknown_mutation_is_never_successful() {
         for step in [MutationStep::Failed, MutationStep::Unknown] {
             for position in 0..3 {
                 let mut steps = [MutationStep::Succeeded; 3];
                 steps[position] = step;
                 let outcome = MutationOutcome {
+                    code: None,
                     completed: true,
                     persistence: steps[0],
                     firmware: steps[1],
@@ -381,6 +420,7 @@ mod tests {
             }
         }
         let outcome = MutationOutcome {
+            code: None,
             completed: true,
             persistence: MutationStep::NotAttempted,
             firmware: MutationStep::Succeeded,
@@ -389,6 +429,7 @@ mod tests {
         };
         assert_eq!(mutation_error(&outcome), None);
         let incomplete = MutationOutcome {
+            code: None,
             completed: false,
             persistence: MutationStep::Succeeded,
             firmware: MutationStep::NotAttempted,

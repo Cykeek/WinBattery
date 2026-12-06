@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use winbattery_core::devlog::Level;
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
     ServiceStatus, ServiceType,
@@ -17,8 +18,19 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 windows_service::define_windows_service!(ffi_service_main, battery_guard_service_main);
 
 pub fn run_dispatcher() -> Result<()> {
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
-    Ok(())
+    match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
+        Ok(()) => {
+            crate::log::info("service.dispatcher_started", "service dispatcher started");
+            Ok(())
+        }
+        Err(error) => {
+            crate::log::error(
+                "service.dispatcher_failed",
+                format!("service dispatcher failed to start: {error}"),
+            );
+            Err(error.into())
+        }
+    }
 }
 
 fn battery_guard_service_main(_arguments: Vec<OsString>) {
@@ -77,6 +89,19 @@ fn run_service() -> Result<()> {
     let startup = (|| -> Result<_> {
         crate::settings::ensure_data_dir()?;
         let settings = crate::settings::load_checked()?;
+        crate::log::detailed(
+            Level::Info,
+            "service.settings_loaded",
+            "settings loaded",
+            None,
+            None,
+            None,
+            serde_json::json!({
+                "stop": settings.stop,
+                "policy": format!("{:?}", settings.policy),
+                "drain_window_minutes": settings.drain_window_minutes,
+            }),
+        );
         let runtime = tokio::runtime::Runtime::new()?;
         let (pipe, worker) = {
             let _runtime = runtime.enter();

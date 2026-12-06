@@ -2,9 +2,11 @@ use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use winbattery_core::ipc::{PIPE_NAME, PROTOCOL_VERSION, Request, Response};
+use winbattery_core::devlog::{Level, LogContext};
+use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
+use winbattery_core::ipc::{PIPE_NAME, PROTOCOL_VERSION, Request, Response, StatusSnapshot};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
     CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -119,38 +121,270 @@ fn server_is_the_service(pipe: &std::fs::File) -> Result<bool, String> {
 ///
 /// The service handles one request per pipe connection. The UI calls this from
 /// the GPUI background executor so the render thread never waits on the pipe.
-pub fn request(request: &Request) -> Result<Response, String> {
-    let mut pipe = std::fs::OpenOptions::new()
+pub fn request(request: &Request) -> Result<Response, DiagnosticError> {
+    let started = Instant::now();
+    static OP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let op = format!(
+        "ipc-{}-{}",
+        std::process::id(),
+        OP_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let name = request_name(request);
+    let mutation = is_mutation(request);
+    let base_fields = request_fields(request, name, mutation);
+    let finish =
+        |outcome: &str, code: Option<String>, message: String, extra: serde_json::Value| {
+            crate::log::detailed_with_op(
+                if outcome == "ok" {
+                    Level::Info
+                } else {
+                    Level::Error
+                },
+                "ipc.request",
+                message,
+                LogContext {
+                    code,
+                    op: Some(op.clone()),
+                    dur_ms: Some(started.elapsed().as_millis() as u64),
+                    outcome: Some(outcome.to_string()),
+                    fields: merge_json(base_fields.clone(), extra),
+                },
+            );
+        };
+
+    let mut pipe = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(pipe_path())
-        .map_err(|error| format!("The service did not answer ({error})"))?;
+    {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            let diagnostic = DiagnosticError::new(
+                DiagnosticCode::PipeUnavailable,
+                format!("The service did not answer ({error})"),
+            );
+            finish(
+                "error",
+                Some(format!("{:?}", diagnostic.code)),
+                diagnostic.message.clone(),
+                serde_json::json!({
+                    "stage": "pipe_open",
+                    "os_error": error.raw_os_error(),
+                    "os_kind": format!("{:?}", error.kind()),
+                }),
+            );
+            return Err(diagnostic);
+        }
+    };
 
+    let mut identity = "fixture_trusted_pipe";
     if !trusts_any_server() {
         match server_is_the_service(&pipe) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(
-                    "Another process is answering on the WinBattery pipe, so its numbers were not trusted."
-                        .to_string(),
-                );
+            Ok(true) => {
+                identity = "local_system";
             }
-            Err(error) => return Err(error),
+            Ok(false) => {
+                let diagnostic = DiagnosticError::new(
+                    DiagnosticCode::UntrustedServer,
+                    "Another process is answering on the WinBattery pipe, so its numbers were not trusted.",
+                );
+                finish(
+                    "error",
+                    Some(format!("{:?}", diagnostic.code)),
+                    diagnostic.message.clone(),
+                    serde_json::json!({"stage": "identity", "identity": "refused"}),
+                );
+                return Err(diagnostic);
+            }
+            Err(error) => {
+                let diagnostic =
+                    DiagnosticError::new(DiagnosticCode::ServerIdentity, error.clone());
+                finish(
+                    "error",
+                    Some(format!("{:?}", diagnostic.code)),
+                    error,
+                    serde_json::json!({"stage": "identity", "identity": "failed"}),
+                );
+                return Err(diagnostic);
+            }
         }
     }
 
-    let timeout = if is_mutation(request) {
+    let timeout = if mutation {
         Duration::from_secs(15)
     } else {
         Duration::from_secs(3)
     };
-    exchange_with_deadline(&mut pipe, request, timeout)
+    let result = exchange_with_deadline(&mut pipe, request, timeout);
+    match &result {
+        Ok(response) => finish(
+            "ok",
+            None,
+            "request completed".to_string(),
+            merge_json(
+                serde_json::json!({"stage": "exchange", "identity": identity}),
+                response_summary(response),
+            ),
+        ),
+        Err(error) => finish(
+            "error",
+            Some(format!("{:?}", error.code)),
+            error.message.clone(),
+            serde_json::json!({
+                "stage": "exchange",
+                "identity": identity,
+                "outcome_unknown": mutation,
+                "timed_out": error.code == DiagnosticCode::RequestTimeout,
+            }),
+        ),
+    }
+    result
+}
+
+pub(crate) fn request_name(request: &Request) -> &'static str {
+    match request {
+        Request::Ping => "ping",
+        Request::GetStatus => "get_status",
+        Request::GetDiagnostics => "get_diagnostics",
+        Request::SetBand { .. } => "set_band",
+        Request::SetPolicy { .. } => "set_policy",
+        Request::SetDrainWindow { .. } => "set_drain_window",
+        Request::ResolveConflict { .. } => "resolve_conflict",
+        Request::RestoreAuto => "restore_auto",
+        Request::ApplyOnce => "apply_once",
+        Request::SetBiosSetting { .. } => "set_bios_setting",
+        Request::ExportDiagnostics => "export_diagnostics",
+    }
+}
+
+fn request_fields(request: &Request, name: &str, mutation: bool) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert("request".into(), serde_json::json!(name));
+    fields.insert("mutation".into(), serde_json::json!(mutation));
+    fields.insert("pipe".into(), serde_json::json!(pipe_path()));
+    match request {
+        Request::SetBand { stop } => {
+            fields.insert("stop".into(), serde_json::json!(stop));
+        }
+        Request::SetPolicy { policy } => {
+            fields.insert("policy".into(), serde_json::json!(format!("{policy:?}")));
+        }
+        Request::SetDrainWindow { minutes } => {
+            fields.insert("minutes".into(), serde_json::json!(minutes));
+        }
+        Request::ResolveConflict { resolution } => {
+            fields.insert(
+                "resolution".into(),
+                serde_json::json!(format!("{resolution:?}")),
+            );
+        }
+        Request::SetBiosSetting { id, .. } => {
+            fields.insert("setting_id".into(), serde_json::json!(id));
+        }
+        _ => {}
+    }
+    serde_json::Value::Object(fields)
+}
+
+fn merge_json(base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    match (base, extra) {
+        (serde_json::Value::Object(mut object), serde_json::Value::Object(extra)) => {
+            object.extend(extra);
+            serde_json::Value::Object(object)
+        }
+        (base, serde_json::Value::Null) => base,
+        (_, extra) => extra,
+    }
+}
+
+fn code_name(code: Option<DiagnosticCode>) -> serde_json::Value {
+    serde_json::json!(code.map(|code| format!("{code:?}")))
+}
+
+fn status_summary(status: &StatusSnapshot) -> serde_json::Value {
+    let now = winbattery_core::now_ms();
+    let state = status.state.as_ref();
+    serde_json::json!({
+        "response": "status",
+        "protocol_version": status.protocol_version,
+        "service_version": status.service_version,
+        "provider": status.provider,
+        "percent": state.map(|state| state.percent),
+        "percent_known": state.map(|state| state.percent_known),
+        "ac_online": state.map(|state| state.ac_online),
+        "charging_flag": state.map(|state| state.charging),
+        "discharging_flag": state.map(|state| state.discharging),
+        "windows_code": state.and_then(|state| state.windows_code),
+        "charge_rate_mw": state.and_then(|state| state.charge_rate_mw),
+        "remaining_mwh": state.and_then(|state| state.remaining_mwh),
+        "full_charge_mwh": state.and_then(|state| state.full_charge_mwh),
+        "remaining_seconds": state.and_then(|state| state.remaining_seconds),
+        "temperature_celsius": state.and_then(|state| state.battery_temperature_celsius),
+        "temperature_age_ms": state
+            .and_then(|state| state.battery_temperature_read_at_ms)
+            .map(|at| now.saturating_sub(at)),
+        "flow": format!("{:?}", status.charging.flow),
+        "updated_at_ms": status.updated_at_ms,
+        "reading_age_ms": now.saturating_sub(status.updated_at_ms),
+        "reading_current": status.reading_is_current(now),
+        "drain_window_minutes": status.drain_window_minutes,
+        "idle_drain_percent_per_hour": status.idle_drain_percent_per_hour,
+        "drain_collecting_since_ms": status.drain_collecting_since_ms,
+        "rate_points": status.rate.points.len(),
+        "effective": format!("{:?}", status.effective),
+        "last_error_code": code_name(status.last_error_code),
+        "provider_error_code": code_name(status.provider_error_code),
+        "inventory_error_code": code_name(status.inventory_error_code),
+    })
+}
+
+fn response_summary(response: &Response) -> serde_json::Value {
+    match response {
+        Response::Pong => serde_json::json!({"response": "pong"}),
+        Response::Status(status) => status_summary(status),
+        Response::Diagnostics(diagnostics) => {
+            let mut summary = status_summary(&diagnostics.status);
+            if let serde_json::Value::Object(map) = &mut summary {
+                map.insert("response".into(), serde_json::json!("diagnostics"));
+                map.insert(
+                    "inventory_present".into(),
+                    serde_json::json!(diagnostics.inventory.is_some()),
+                );
+                map.insert(
+                    "conflict_events".into(),
+                    serde_json::json!(diagnostics.conflict_events.len()),
+                );
+                map.insert(
+                    "provider_quirks".into(),
+                    serde_json::json!(diagnostics.provider_quirks.len()),
+                );
+            }
+            summary
+        }
+        Response::Ok => serde_json::json!({"response": "ok"}),
+        Response::Mutation(outcome) => serde_json::json!({
+            "response": "mutation",
+            "completed": outcome.completed,
+            "persistence": format!("{:?}", outcome.persistence),
+            "firmware": format!("{:?}", outcome.firmware),
+            "read_back": format!("{:?}", outcome.read_back),
+            "code": code_name(outcome.code),
+            "message": outcome.message,
+        }),
+        Response::Exported { .. } => serde_json::json!({"response": "exported"}),
+        Response::Error { message, code } => serde_json::json!({
+            "response": "error",
+            "code": code_name(*code),
+            "message": message,
+        }),
+    }
 }
 
 pub(crate) fn is_mutation(request: &Request) -> bool {
     matches!(
         request,
         Request::SetBand { .. }
+            | Request::SetDrainWindow { .. }
             | Request::SetPolicy { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
@@ -159,12 +393,15 @@ pub(crate) fn is_mutation(request: &Request) -> bool {
     )
 }
 
-pub(crate) fn require_protocol(version: u32) -> Result<(), String> {
+pub(crate) fn require_protocol(version: u32) -> Result<(), DiagnosticError> {
     if version == PROTOCOL_VERSION {
         Ok(())
     } else {
-        Err(format!(
-            "Unsupported service protocol {version}; this app requires {PROTOCOL_VERSION}. Controls are disabled. Update the service and refresh."
+        Err(DiagnosticError::new(
+            DiagnosticCode::ProtocolMismatch,
+            format!(
+                "Unsupported service protocol {version}; this app requires {PROTOCOL_VERSION}. Controls are disabled. Update the service and refresh."
+            ),
         ))
     }
 }
@@ -176,9 +413,15 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn new(timeout: Duration) -> Result<Self, String> {
-        let thread = unsafe { OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId()) }
-            .map_err(|error| format!("Could not bound the service request ({error})"))?;
+    fn new(timeout: Duration) -> Result<Self, DiagnosticError> {
+        let thread = unsafe { OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId()) }.map_err(
+            |error| {
+                DiagnosticError::new(
+                    DiagnosticCode::RequestDeadline,
+                    format!("Could not bound the service request ({error})"),
+                )
+            },
+        )?;
         let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
         let (done, receiver) = mpsc::channel();
         let expired = Arc::new(AtomicBool::new(false));
@@ -199,7 +442,12 @@ impl Watchdog {
                     }
                 }
             })
-            .map_err(|error| format!("Could not start the service deadline ({error})"))?;
+            .map_err(|error| {
+                DiagnosticError::new(
+                    DiagnosticCode::RequestDeadline,
+                    format!("Could not start the service deadline ({error})"),
+                )
+            })?;
         Ok(Self {
             done,
             expired,
@@ -207,9 +455,12 @@ impl Watchdog {
         })
     }
 
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), DiagnosticError> {
         if self.expired.load(Ordering::Acquire) {
-            Err("The service request timed out.".into())
+            Err(DiagnosticError::new(
+                DiagnosticCode::RequestTimeout,
+                "The service request timed out.",
+            ))
         } else {
             Ok(())
         }
@@ -229,21 +480,30 @@ fn exchange_with_deadline(
     pipe: &mut std::fs::File,
     request: &Request,
     timeout: Duration,
-) -> Result<Response, String> {
+) -> Result<Response, DiagnosticError> {
     let watchdog = Watchdog::new(timeout)?;
     let result = exchange(pipe, request, &watchdog);
     let expired = watchdog.expired.load(Ordering::Acquire);
     drop(watchdog);
     if expired {
-        return Err(if is_mutation(request) {
-            "Outcome unknown: the service request timed out. The change may have been applied. Refresh before deciding what to do; do not retry automatically.".into()
-        } else {
-            "The service did not answer before the request deadline.".into()
-        });
+        return Err(DiagnosticError::new(
+            DiagnosticCode::RequestTimeout,
+            if is_mutation(request) {
+                "Outcome unknown: the service request timed out. The change may have been applied. Refresh before deciding what to do; do not retry automatically."
+            } else {
+                "The service did not answer before the request deadline."
+            },
+        ));
     }
     result.map_err(|error| {
         if is_mutation(request) {
-            format!("Outcome unknown: {error}. The change may have been applied. Refresh before deciding what to do; do not retry automatically.")
+            DiagnosticError::new(
+                error.code,
+                format!(
+                    "Outcome unknown: {}. The change may have been applied. Refresh before deciding what to do; do not retry automatically.",
+                    error.message
+                ),
+            )
         } else {
             error
         }
@@ -254,33 +514,43 @@ fn exchange(
     pipe: &mut std::fs::File,
     request: &Request,
     watchdog: &Watchdog,
-) -> Result<Response, String> {
-    let body = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+) -> Result<Response, DiagnosticError> {
+    let body = serde_json::to_vec(request)
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::InvalidRequest, error.to_string()))?;
     if body.is_empty() || body.len() > 1024 * 1024 {
-        return Err("invalid request size".into());
+        return Err(DiagnosticError::new(
+            DiagnosticCode::InvalidRequest,
+            "invalid request size",
+        ));
     }
     watchdog.check()?;
     pipe.write_all(&(body.len() as u32).to_le_bytes())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
     watchdog.check()?;
-    pipe.write_all(&body).map_err(|error| error.to_string())?;
+    pipe.write_all(&body)
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
     watchdog.check()?;
-    pipe.flush().map_err(|error| error.to_string())?;
+    pipe.flush()
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
 
     let mut length = [0u8; 4];
     watchdog.check()?;
     pipe.read_exact(&mut length)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > 1024 * 1024 {
-        return Err("invalid response from the service".to_string());
+        return Err(DiagnosticError::new(
+            DiagnosticCode::InvalidResponse,
+            "invalid response from the service",
+        ));
     }
 
     let mut response = vec![0u8; length];
     watchdog.check()?;
     pipe.read_exact(&mut response)
-        .map_err(|error| error.to_string())?;
-    serde_json::from_slice(&response).map_err(|error| error.to_string())
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
+    serde_json::from_slice(&response)
+        .map_err(|error| DiagnosticError::new(DiagnosticCode::InvalidResponse, error.to_string()))
 }
 #[cfg(test)]
 mod tests {
@@ -374,8 +644,24 @@ mod tests {
             std::time::Duration::from_millis(30),
         )
         .expect_err("stalled private pipe must time out");
-        assert!(error.contains("Outcome unknown"), "{error}");
+        assert_eq!(error.code, DiagnosticCode::RequestTimeout);
+        assert!(error.message.contains("Outcome unknown"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn expired_watchdog_reports_request_timeout() {
+        let (done, receiver) = mpsc::channel();
+        let watchdog = Watchdog {
+            done,
+            expired: Arc::new(AtomicBool::new(true)),
+            worker: None,
+        };
+        let error = watchdog
+            .check()
+            .expect_err("an expired watchdog must reject the request");
+        assert_eq!(error.code, DiagnosticCode::RequestTimeout);
+        drop(receiver);
     }
 
     #[test]
@@ -405,9 +691,15 @@ mod tests {
         assert!(
             require_protocol(PROTOCOL_VERSION - 1)
                 .unwrap_err()
+                .to_string()
                 .contains("Controls are disabled")
         );
-        assert!(require_protocol(PROTOCOL_VERSION + 1).is_err());
+        assert_eq!(
+            require_protocol(PROTOCOL_VERSION + 1)
+                .expect_err("future protocol must be rejected")
+                .code,
+            DiagnosticCode::ProtocolMismatch
+        );
     }
 
     #[test]

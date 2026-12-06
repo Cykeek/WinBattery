@@ -143,6 +143,10 @@ unsafe fn run() {
         );
 
         if !add_icon(window) {
+            crate::log::warn(
+                "app.tray_icon_refused",
+                "shell notification icon was refused",
+            );
             eprintln!("shell notification icon was refused");
         }
 

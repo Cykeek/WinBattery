@@ -24,6 +24,26 @@ use winbattery_core::policy::BiosPolicy;
 use winbattery_core::provider::ChargeControl;
 
 fn main() -> anyhow::Result<()> {
+    log::init();
+    log::install_panic_hook();
+    log::detailed(
+        winbattery_core::devlog::Level::Info,
+        "service.start",
+        "process starting",
+        None,
+        None,
+        None,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "dev_logs": log::enabled(),
+        }),
+    );
+    let result = run();
+    log::flush();
+    result
+}
+
+fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     validate_args(&args)?;
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
@@ -80,6 +100,7 @@ fn main() -> anyhow::Result<()> {
             }
         };
 
+        crate::log::info("service.client_request", format!("client request {action}"));
         let runtime = tokio::runtime::Runtime::new()?;
         let response: Response = runtime.block_on(client::request(&request))?;
         return print_response(response);
@@ -323,7 +344,10 @@ fn validate_args(args: &[String]) -> anyhow::Result<()> {
 fn print_response(response: Response) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(&response)?);
     match response {
-        Response::Error { message } => anyhow::bail!(message),
+        Response::Error { message, code } => anyhow::bail!(
+            "{}: {message}",
+            code.unwrap_or(winbattery_core::error_codes::DiagnosticCode::Internal)
+        ),
         Response::Mutation(outcome) if !outcome.completed => anyhow::bail!(outcome.message),
         _ => Ok(()),
     }
@@ -393,6 +417,7 @@ mod cli_tests {
     #[test]
     fn incomplete_mutation_outcome_is_an_error() {
         let result = print_response(Response::Mutation(winbattery_core::ipc::MutationOutcome {
+            code: None,
             completed: false,
             persistence: winbattery_core::ipc::MutationStep::Succeeded,
             firmware: winbattery_core::ipc::MutationStep::Unknown,

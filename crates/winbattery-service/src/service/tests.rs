@@ -1,6 +1,71 @@
 use super::*;
+use std::collections::VecDeque;
 use winbattery_core::bios::{BiosFeature, BiosFeatureKind, BiosInventory};
-use winbattery_core::provider::ProviderError;
+use winbattery_core::provider::{BiosWriteError, ProviderError};
+
+#[test]
+fn diagnostic_causes_survive_mutation_context() {
+    use winbattery_core::error_codes::DiagnosticCode as Code;
+    let code = |response: Response| match response {
+        Response::Error { code, .. } => code,
+        Response::Mutation(outcome) => outcome.code,
+        other => panic!("unexpected response {other:?}"),
+    };
+    let mut failed_save = worker(BiosPolicy::Always);
+    failed_save.save_settings = save_error;
+    assert_eq!(
+        code(response(&mut failed_save, |reply| Command::SetBand {
+            stop: 85,
+            reply
+        })),
+        Some(Code::SettingsSave)
+    );
+    let mut invalid = worker(BiosPolicy::Always);
+    assert_eq!(
+        code(response(&mut invalid, |reply| Command::SetBand {
+            stop: 255,
+            reply
+        })),
+        Some(Code::InvalidLimit)
+    );
+    let mut read = worker(BiosPolicy::Always);
+    read.provider.fail_read = true;
+    assert_eq!(
+        code(response(&mut read, |reply| Command::ApplyOnce { reply })),
+        Some(Code::FirmwareRead)
+    );
+    let mut uncertain = worker(BiosPolicy::Always);
+    uncertain.provider.state.mode = ChargeMode::Auto;
+    uncertain.provider.fail_after_write = true;
+    assert_eq!(
+        code(response(&mut uncertain, |reply| Command::ApplyOnce {
+            reply
+        })),
+        Some(Code::ReadBackUnavailable)
+    );
+    let mut mismatch = worker(BiosPolicy::Always);
+    mismatch.provider.state.mode = ChargeMode::Auto;
+    mismatch.provider.ignore_write = true;
+    assert_eq!(
+        code(response(&mut mismatch, |reply| Command::ApplyOnce {
+            reply
+        })),
+        Some(Code::WriteMismatch)
+    );
+}
+
+#[test]
+fn read_context_does_not_mask_a_typed_provider_cause() {
+    let protocol = anyhow::Error::new(ProviderError::Protocol("invalid reply".into()))
+        .context(Code::FirmwareRead);
+    assert_eq!(diagnostic_code(&protocol), Code::FirmwareProtocol);
+    let unavailable = anyhow::Error::new(ProviderError::Unavailable("missing provider".into()))
+        .context(Code::FirmwareRead);
+    assert_eq!(diagnostic_code(&unavailable), Code::ProviderUnavailable);
+    let uncertain = anyhow::Error::new(ProviderError::Protocol("invalid reply".into()))
+        .context(Code::ReadBackUnavailable);
+    assert_eq!(diagnostic_code(&uncertain), Code::ReadBackUnavailable);
+}
 
 struct FakeProvider {
     state: ChargeState,
@@ -12,7 +77,11 @@ struct FakeProvider {
     bios_inventory: Option<BiosInventory>,
     bios_writes: Vec<String>,
     ignore_bios_write: bool,
+    bios_write_unavailable: bool,
+    bios_write_protocol: bool,
+    bios_write_read_failure: bool,
     next_read: Option<ChargeState>,
+    scripted_reads: VecDeque<ChargeState>,
 }
 
 impl ChargeControl for FakeProvider {
@@ -23,6 +92,10 @@ impl ChargeControl for FakeProvider {
     fn read(&mut self) -> std::result::Result<ChargeState, ProviderError> {
         if self.fail_read {
             return Err(ProviderError::Read("test read failure".into()));
+        }
+        if let Some(state) = self.scripted_reads.pop_front() {
+            self.state = state.clone();
+            return Ok(state);
         }
         if let Some(state) = self.next_read.take() {
             self.state = state;
@@ -65,14 +138,28 @@ impl ChargeControl for FakeProvider {
         id: &str,
         expected_current: &str,
         value: &str,
-    ) -> std::result::Result<(), ProviderError> {
-        let inventory = self
-            .bios_inventory
-            .as_mut()
-            .ok_or_else(|| ProviderError::Write("no settings".into()))?;
+    ) -> std::result::Result<(), BiosWriteError> {
+        if self.bios_write_unavailable {
+            return Err(BiosWriteError::NotSubmitted(ProviderError::Unavailable(
+                "BIOS interface unavailable".into(),
+            )));
+        }
+        if self.bios_write_protocol {
+            return Err(BiosWriteError::NotSubmitted(ProviderError::Protocol(
+                "unexpected BIOS interface".into(),
+            )));
+        }
+        if self.bios_write_read_failure {
+            return Err(BiosWriteError::NotSubmitted(ProviderError::Read(
+                "BIOS inventory read failed".into(),
+            )));
+        }
+        let inventory = self.bios_inventory.as_mut().ok_or_else(|| {
+            BiosWriteError::NotSubmitted(ProviderError::Write("no settings".into()))
+        })?;
         let name = inventory
             .resolve_edit(id, expected_current, value)
-            .map_err(ProviderError::Write)?
+            .map_err(|error| BiosWriteError::NotSubmitted(ProviderError::Write(error)))?
             .name
             .clone();
         self.bios_writes.push(id.into());
@@ -99,6 +186,9 @@ impl FakeProvider {
                 charging: false,
                 discharging: false,
                 charge_rate_mw: None,
+                remaining_seconds: None,
+                battery_temperature_celsius: None,
+                battery_temperature_read_at_ms: None,
                 remaining_mwh: None,
                 full_charge_mwh: None,
                 windows_code: None,
@@ -113,7 +203,11 @@ impl FakeProvider {
             bios_inventory: None,
             bios_writes: Vec::new(),
             ignore_bios_write: false,
+            bios_write_unavailable: false,
+            bios_write_protocol: false,
+            bios_write_read_failure: false,
             next_read: None,
+            scripted_reads: VecDeque::new(),
         }
     }
 }
@@ -246,8 +340,14 @@ fn current_reading_requires_matching_fresh_timestamps_and_no_error() {
 
 fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
     let state = FakeProvider::new().state;
+    let charging_sample = Some(sample_of(&state));
     let mut charging = ChargingDetector::new();
     let charging_report = charging.sample(&sample_of(&state));
+    let mut rate_charging = ChargingDetector::new();
+    let rate_flow = rate_charging.sample(&sample_of(&state)).flow;
+    let rate_last_at_ms =
+        (rate_flow == ChargeFlow::Charging && state.percent_known && state.percent <= 100)
+            .then_some(state.read_at_ms);
     Worker {
         provider: FakeProvider {
             state: state.clone(),
@@ -258,20 +358,34 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         inventory: None,
         inventory_at_ms: now_ms(),
         last_state: Some(state),
+        health: None,
+        health_attempt_at_ms: None,
         last_error: None,
+        last_error_code: None,
         events: vec![],
-        settings: Settings { stop: 80, policy },
+        settings: Settings {
+            stop: 80,
+            policy,
+            ..Settings::default()
+        },
         save_settings: save_ok,
         fail_open_attempted: false,
         restore_authorized: false,
         inventory_error: None,
         provider_error: None,
         write_uncertain: None,
+        write_uncertain_code: None,
         mutation: empty_mutation(),
         charging,
+        charging_sample,
         charging_report,
+        rate_charging,
+        rate_sample: charging_sample,
+        rate_flow,
         verify: None,
         rates: RateRing::new(),
+        rate_last_at_ms,
+        drain: DrainRing::default(),
         store: Store::disabled(),
     }
 }
@@ -303,6 +417,571 @@ fn succeeded(response: &Response) -> bool {
 
 fn failed(response: &Response) -> bool {
     !succeeded(response)
+}
+
+#[test]
+fn drain_window_commands_only_persist_settings_even_when_provider_reads_fail() {
+    let mut worker = worker(BiosPolicy::Always);
+    worker.provider.fail_read = true;
+    for minutes in [3, 5, 10, 15] {
+        let result = response(&mut worker, |reply| Command::SetDrainWindow {
+            minutes,
+            reply,
+        });
+        match result {
+            Response::Mutation(outcome) => {
+                assert!(outcome.completed);
+                assert_eq!(outcome.persistence, MutationStep::Succeeded);
+                assert_eq!(outcome.firmware, MutationStep::NotAttempted);
+                assert_eq!(outcome.read_back, MutationStep::NotAttempted);
+            }
+            other => panic!("expected settings-only outcome, got {other:?}"),
+        }
+        assert_eq!(worker.status().drain_window_minutes, minutes);
+        assert_eq!(worker.settings.drain_window_minutes, minutes);
+    }
+    assert!(worker.provider.writes.is_empty());
+    assert!(worker.provider.bios_writes.is_empty());
+    assert!(worker.last_error.is_none());
+    eprintln!(
+        "runtime-stats-20261205-r1 T1 setting success=3/5/10/15 persisted firmware/read_back=not_attempted provider unavailable tolerated"
+    );
+}
+
+#[test]
+fn drain_window_rejections_preserve_settings_and_measurements() {
+    let mut worker = worker(BiosPolicy::Always);
+    for minutes in [0, 4, 9, 255] {
+        assert!(matches!(
+            response(&mut worker, |reply| Command::SetDrainWindow {
+                minutes,
+                reply
+            }),
+            Response::Error {
+                code: Some(Code::InvalidRequest),
+                ..
+            }
+        ));
+        assert_eq!(worker.settings.drain_window_minutes, 10);
+    }
+    worker.save_settings = save_error;
+    let result = response(&mut worker, |reply| Command::SetDrainWindow {
+        minutes: 3,
+        reply,
+    });
+    assert!(matches!(result, Response::Mutation(outcome)
+        if !outcome.completed && outcome.code == Some(Code::SettingsSave)
+        && outcome.persistence == MutationStep::Failed
+        && outcome.firmware == MutationStep::NotAttempted));
+    assert_eq!(worker.status().drain_window_minutes, 10);
+    assert!(worker.provider.writes.is_empty());
+    assert!(worker.provider.bios_writes.is_empty());
+    eprintln!(
+        "runtime-stats-20261205-r1 T1 safe-invalid=0/4/9/255 rejected save-failure retained=10 firmware writes=0"
+    );
+}
+
+#[test]
+fn legacy_charge_state_defaults_optional_runtime_and_temperature_to_unknown() {
+    let mut value = serde_json::to_value(ChargeState::unknown(1_000)).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("remaining_seconds");
+    object.remove("battery_temperature_celsius");
+    let state: ChargeState = serde_json::from_value(value).unwrap();
+    assert_eq!(state.remaining_seconds, None);
+    assert_eq!(state.battery_temperature_celsius, None);
+}
+
+#[test]
+fn drain_samples_reset_after_failed_reads_and_leave_charging_chart_empty() {
+    let mut worker = worker(BiosPolicy::Always);
+    let now = now_ms();
+    for elapsed in (0..=600_000).step_by(5_000) {
+        let mut state = ChargeState::unknown(now - 600_000 + elapsed);
+        state.percent_known = true;
+        state.discharging = true;
+        state.percent = 90 - (elapsed / 60_000) as u8;
+        worker.set_state(state);
+        worker.observe(now);
+    }
+    let status = worker.status();
+    assert_eq!(status.idle_drain_percent_per_hour, Some(-60.0));
+    assert_eq!(status.drain_collecting_since_ms, Some(now - 600_000));
+    assert!(status.rate.points.is_empty());
+    let chart = worker.rates.series();
+    assert!(succeeded(&response(&mut worker, |reply| {
+        Command::SetDrainWindow { minutes: 15, reply }
+    })));
+    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
+    assert_eq!(worker.rates.series(), chart);
+    assert!(succeeded(&response(&mut worker, |reply| {
+        Command::SetDrainWindow { minutes: 10, reply }
+    })));
+    assert_eq!(worker.status().idle_drain_percent_per_hour, Some(-60.0));
+    worker.provider.fail_read = true;
+    assert!(worker.tick(false).is_err());
+    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
+    assert_eq!(worker.status().drain_collecting_since_ms, None);
+    worker.provider.fail_read = false;
+    worker.provider.state.ac_online = false;
+    worker.provider.state.discharging = true;
+    worker.tick(false).unwrap();
+    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
+    assert!(worker.provider.writes.is_empty());
+}
+
+fn charging_rate_state(at_ms: u64, percent: u8) -> ChargeState {
+    let mut state = ChargeState::unknown(at_ms);
+    state.percent = percent;
+    state.percent_known = true;
+    state.ac_online = true;
+    state.charging = true;
+    state
+}
+
+fn observe_charging_rate(worker: &mut Worker<FakeProvider>, at_ms: u64, percent: u8) {
+    let state = charging_rate_state(at_ms, percent);
+    worker.validate_rate_read(&state);
+    worker.set_state(state);
+    worker.observe(at_ms);
+}
+
+fn populate_rate(worker: &mut Worker<FakeProvider>, start: u64) {
+    for elapsed in (0..=240_000).step_by(5_000) {
+        observe_charging_rate(worker, start + elapsed, 50 + (elapsed / 60_000) as u8);
+    }
+    assert!(worker.rates.current().is_some());
+}
+
+fn scripted_noncharging(at_ms: u64) -> ChargeState {
+    let mut state = ChargeState::unknown(at_ms);
+    state.mode = ChargeMode::Auto;
+    state.percent_known = true;
+    state.percent = 50;
+    state.discharging = true;
+    state
+}
+
+fn script_reads(worker: &mut Worker<FakeProvider>, states: impl IntoIterator<Item = ChargeState>) {
+    worker.provider.scripted_reads.extend(states);
+}
+
+#[test]
+fn rate_series_is_limited_to_the_current_contiguous_charging_session() {
+    let mut worker = worker(BiosPolicy::Always);
+    let start = now_ms() + 1;
+    for elapsed in (0..=240_000).step_by(5_000) {
+        observe_charging_rate(&mut worker, start + elapsed, 50 + (elapsed / 60_000) as u8);
+    }
+    assert!(worker.rates.current().unwrap() > 0.0);
+
+    let mut held = ChargeState::unknown(start + 245_000);
+    held.percent_known = true;
+    held.percent = 54;
+    held.ac_online = true;
+    worker.set_state(held.clone());
+    worker.observe(held.read_at_ms);
+    assert!(worker.rates.is_empty());
+
+    let mut discharging = held;
+    discharging.read_at_ms += 5_000;
+    discharging.ac_online = false;
+    discharging.discharging = true;
+    worker.set_state(discharging.clone());
+    worker.observe(discharging.read_at_ms);
+    assert!(worker.rates.is_empty());
+
+    let mut unknown_percent = ChargeState::unknown(discharging.read_at_ms + 5_000);
+    unknown_percent.percent = 55;
+    unknown_percent.ac_online = false;
+    unknown_percent.percent_known = false;
+    worker.set_state(unknown_percent.clone());
+    worker.observe(unknown_percent.read_at_ms);
+    assert!(worker.rates.is_empty());
+
+    let next_session = unknown_percent.read_at_ms + 5_000;
+    observe_charging_rate(&mut worker, next_session, 70);
+    for elapsed in (5_000..=240_000).step_by(5_000) {
+        observe_charging_rate(
+            &mut worker,
+            next_session + elapsed,
+            70 + (elapsed / 60_000) as u8,
+        );
+    }
+    assert!(worker.rates.current().unwrap() > 0.0);
+}
+
+#[test]
+fn rate_series_restarts_after_gap_backwards_time_and_read_error() {
+    let mut worker = worker(BiosPolicy::Always);
+    let start = now_ms() + 1;
+    for elapsed in (0..=240_000).step_by(5_000) {
+        observe_charging_rate(&mut worker, start + elapsed, 50 + (elapsed / 60_000) as u8);
+    }
+    assert!(worker.rates.current().is_some());
+
+    observe_charging_rate(&mut worker, start + 260_000, 55);
+    assert_eq!(worker.rates.len(), 1);
+    assert!(worker.rates.series().points.is_empty());
+
+    observe_charging_rate(&mut worker, start + 250_000, 56);
+    assert_eq!(worker.rates.len(), 1);
+    assert!(worker.rates.series().points.is_empty());
+
+    for elapsed in (5_000..=240_000).step_by(5_000) {
+        observe_charging_rate(
+            &mut worker,
+            start + 250_000 + elapsed,
+            56 + (elapsed / 60_000) as u8,
+        );
+    }
+    assert!(worker.rates.current().is_some());
+
+    observe_charging_rate(&mut worker, start + 520_000, 60);
+    assert_eq!(worker.rates.len(), 1);
+    assert!(worker.rates.series().points.is_empty());
+
+    for elapsed in (5_000..=240_000).step_by(5_000) {
+        observe_charging_rate(
+            &mut worker,
+            start + 520_000 + elapsed,
+            60 + (elapsed / 60_000) as u8,
+        );
+    }
+    assert!(worker.rates.current().is_some());
+    observe_charging_rate(&mut worker, start + 780_000, 65);
+    assert_eq!(worker.rates.len(), 1);
+    assert!(worker.rates.series().points.is_empty());
+    worker.provider.fail_read = true;
+    assert!(worker.tick(false).is_err());
+    assert!(worker.rates.is_empty());
+}
+
+#[test]
+fn successful_discarded_prechecks_break_rate_sessions_before_reentry() {
+    let start = now_ms() + 1;
+    let end = start + 240_000;
+
+    let mut set_band = worker(BiosPolicy::Always);
+    populate_rate(&mut set_band, start);
+    script_reads(&mut set_band, [scripted_noncharging(end + 5_000)]);
+    set_band.set_band(90).unwrap();
+    script_reads(&mut set_band, [charging_rate_state(end + 10_000, 55)]);
+    set_band.tick(false).unwrap();
+    assert!(set_band.rates.series().points.is_empty());
+
+    let mut retry = worker(BiosPolicy::Always);
+    populate_rate(&mut retry, start);
+    script_reads(
+        &mut retry,
+        [
+            scripted_noncharging(end + 5_000),
+            charging_rate_state(end + 10_000, 55),
+        ],
+    );
+    retry.resolve(ConflictResolution::Retry).unwrap();
+    assert_eq!(retry.rates.len(), 1);
+    assert!(retry.status().rate.points.is_empty());
+
+    let mut ac_required = worker(BiosPolicy::Always);
+    populate_rate(&mut ac_required, start);
+    ac_required.capabilities.requires_ac = true;
+    let mut offline = scripted_noncharging(end + 5_000);
+    offline.discharging = false;
+    script_reads(&mut ac_required, [offline]);
+    assert!(ac_required.set_band(90).is_err());
+    assert!(ac_required.rates.is_empty());
+}
+
+#[test]
+fn duplicate_tick_and_final_readback_preserve_a_charging_rate_series() {
+    let start = now_ms() + 1;
+    let mut duplicate_tick = worker(BiosPolicy::Always);
+    populate_rate(&mut duplicate_tick, start);
+    let before = duplicate_tick.rates.series();
+    script_reads(
+        &mut duplicate_tick,
+        [charging_rate_state(start + 240_000, 54)],
+    );
+    duplicate_tick.tick(false).unwrap();
+    assert_eq!(duplicate_tick.rates.series(), before);
+
+    let mut readback = worker(BiosPolicy::Always);
+    populate_rate(&mut readback, start);
+    let before = readback.rates.series();
+    let mut before_write = charging_rate_state(start + 240_000, 54);
+    before_write.mode = ChargeMode::Inhibit;
+    let mut before_write_again = before_write.clone();
+    before_write_again.read_at_ms = start + 240_000;
+    let mut after_write = before_write.clone();
+    after_write.mode = ChargeMode::Auto;
+    script_reads(
+        &mut readback,
+        [before_write, before_write_again, after_write],
+    );
+    readback.set_band(90).unwrap();
+    assert_eq!(readback.rates.series(), before);
+}
+
+#[test]
+fn discarded_reads_define_backward_and_gap_boundaries() {
+    let start = now_ms() + 1;
+    let end = start + 240_000;
+    let mut backwards = worker(BiosPolicy::Always);
+    populate_rate(&mut backwards, start);
+    let mut before_write = charging_rate_state(end + 5_000, 55);
+    before_write.mode = ChargeMode::Inhibit;
+    let mut intermediate = before_write.clone();
+    intermediate.read_at_ms = end + 4_000;
+    let mut readback = before_write.clone();
+    readback.mode = ChargeMode::Auto;
+    readback.read_at_ms = end + 3_000;
+    script_reads(&mut backwards, [before_write, intermediate, readback]);
+    backwards.set_band(90).unwrap();
+    assert!(backwards.rates.is_empty());
+
+    let mut gap_boundary = worker(BiosPolicy::Always);
+    populate_rate(&mut gap_boundary, start);
+    let mut first_precheck = charging_rate_state(end + 5_000, 55);
+    first_precheck.mode = ChargeMode::Auto;
+    script_reads(&mut gap_boundary, [first_precheck]);
+    gap_boundary.set_band(81).unwrap();
+    let mut second_precheck = charging_rate_state(end + 20_001, 55);
+    second_precheck.mode = ChargeMode::Auto;
+    script_reads(&mut gap_boundary, [second_precheck]);
+    gap_boundary.set_band(82).unwrap();
+    assert!(gap_boundary.status().rate.points.is_empty());
+}
+
+#[test]
+fn rate_series_accepts_canonical_capacity_charging_without_the_firmware_bit() {
+    let mut worker = worker(BiosPolicy::Always);
+    let start = now_ms() + 1;
+    for elapsed in (0..=600_000).step_by(5_000) {
+        let mut state = charging_rate_state(start + elapsed, 50 + (elapsed / 60_000) as u8);
+        state.charging = false;
+        state.remaining_mwh = Some(30_000 + (elapsed / 5_000) as u32);
+        state.full_charge_mwh = Some(60_000);
+        script_reads(&mut worker, [state]);
+        worker.tick(false).unwrap();
+    }
+    assert_eq!(worker.charging_report.flow, ChargeFlow::Charging);
+    assert!(worker.rates.current().is_some());
+}
+
+fn capacity_rate_worker(start_percent: u8) -> Worker<FakeProvider> {
+    let mut worker = worker(BiosPolicy::Always);
+    let start = now_ms() + 1;
+    for elapsed in (0..=600_000).step_by(5_000) {
+        let mut state =
+            charging_rate_state(start + elapsed, start_percent + (elapsed / 60_000) as u8);
+        state.charging = false;
+        state.remaining_mwh = Some(30_000 + (elapsed / 5_000) as u32);
+        state.full_charge_mwh = Some(60_000);
+        script_reads(&mut worker, [state]);
+        worker.tick(false).unwrap();
+    }
+    assert_eq!(worker.status().charging.flow, ChargeFlow::Charging);
+    assert!(!worker.status().rate.points.is_empty());
+    worker
+}
+
+#[test]
+fn capacity_only_duplicate_discarded_set_band_preserves_canonical_and_full_rate() {
+    let mut worker = capacity_rate_worker(50);
+    let before = worker.status();
+    script_reads(&mut worker, [before.state.clone().unwrap()]);
+    worker.set_band(90).unwrap();
+    let after = worker.status();
+    assert_eq!(after.charging, before.charging);
+    assert_eq!(after.rate, before.rate);
+    assert_eq!(worker.settings.stop, 90);
+    assert_eq!(worker.mutation.persistence, MutationStep::Succeeded);
+    assert!(worker.provider.scripted_reads.is_empty());
+    assert!(worker.provider.writes.is_empty());
+}
+
+#[test]
+fn capacity_only_duplicate_tick_preserves_canonical_and_full_rate() {
+    let mut worker = capacity_rate_worker(50);
+    let before = worker.status();
+    script_reads(&mut worker, [before.state.clone().unwrap()]);
+    worker.tick(false).unwrap();
+    let after = worker.status();
+    assert_eq!(after.charging, before.charging);
+    assert_eq!(after.rate, before.rate);
+    assert!(worker.provider.scripted_reads.is_empty());
+    assert!(worker.provider.writes.is_empty());
+
+    let mut telemetry = after.state.unwrap();
+    telemetry.remaining_seconds = Some(1234);
+    telemetry.battery_temperature_celsius = Some(30.0);
+    script_reads(&mut worker, [telemetry.clone()]);
+    worker.tick(false).unwrap();
+    assert_eq!(worker.status().state, Some(telemetry));
+    assert_eq!(worker.status().charging, before.charging);
+    assert_eq!(worker.status().rate, before.rate);
+}
+
+#[test]
+fn capacity_only_duplicate_readback_preserves_canonical_and_full_rate() {
+    let mut worker = capacity_rate_worker(50);
+    let before = worker.status();
+    let state = before.state.clone().unwrap();
+    worker.engine.set_policy(BiosPolicy::MonitorOnly);
+    worker.restore_authorized = true;
+    script_reads(&mut worker, [state.clone(), state]);
+    assert_eq!(
+        worker
+            .write_firmware(ChargeMode::Auto, WriteAuthorization::Restore)
+            .unwrap(),
+        ChargeMode::Auto
+    );
+    let after = worker.status();
+    assert_eq!(after.charging, before.charging);
+    assert_eq!(after.rate, before.rate);
+    assert_eq!(worker.provider.writes, [ChargeMode::Auto]);
+    assert_eq!(worker.mutation.firmware, MutationStep::Succeeded);
+    assert_eq!(worker.mutation.read_back, MutationStep::Succeeded);
+    assert!(worker.provider.scripted_reads.is_empty());
+}
+
+#[test]
+fn capacity_only_discarded_sample_does_not_skip_primary_sampling() {
+    let mut worker = capacity_rate_worker(50);
+    let before = worker.status();
+    let mut next = before.state.clone().unwrap();
+    next.read_at_ms += 5_000;
+    next.remaining_mwh = next.remaining_mwh.map(|value| value + 1);
+    script_reads(&mut worker, [next.clone(), next.clone()]);
+    worker.set_band(90).unwrap();
+    assert_eq!(worker.status().charging, before.charging);
+    worker.tick(false).unwrap();
+    let after = worker.status();
+    assert_eq!(after.charging.flow, ChargeFlow::Charging);
+    assert_eq!(after.charging.at_ms, next.read_at_ms);
+    assert_eq!(after.rate.points.len(), before.rate.points.len() + 1);
+    assert_eq!(
+        &after.rate.points[..before.rate.points.len()],
+        before.rate.points
+    );
+    assert!(worker.provider.scripted_reads.is_empty());
+}
+
+#[test]
+fn capacity_only_changed_sample_fields_are_resampled_by_both_detectors() {
+    for field in 0..9 {
+        let mut worker = capacity_rate_worker(50);
+        let original = worker.status().state.unwrap();
+        let mut changed = original.clone();
+        match field {
+            0 => changed.percent += 1,
+            1 => changed.percent_known = false,
+            2 => changed.ac_online = false,
+            3 => changed.charging = true,
+            4 => changed.discharging = true,
+            5 => changed.remaining_mwh = changed.remaining_mwh.map(|value| value + 1),
+            6 => changed.full_charge_mwh = Some(61_000),
+            7 => changed.windows_code = Some(1),
+            8 => changed.mode = ChargeMode::Inhibit,
+            _ => unreachable!(),
+        }
+        script_reads(&mut worker, [changed.clone()]);
+        let read = worker.read_state().unwrap();
+        worker.set_state(read);
+        assert!(worker.status().charging.trend_gap, "field {field}");
+        let mut next = original;
+        next.read_at_ms += 5_000;
+        next.remaining_mwh = next.remaining_mwh.map(|value| value + 1);
+        script_reads(&mut worker, [next]);
+        worker.tick(false).unwrap();
+        assert_eq!(worker.rate_flow, ChargeFlow::Held, "field {field}");
+        assert_eq!(
+            worker.status().charging.flow,
+            ChargeFlow::Held,
+            "field {field}"
+        );
+        assert!(worker.status().rate.points.is_empty(), "field {field}");
+    }
+}
+
+#[test]
+fn capacity_only_primary_write_reset_epochs_do_not_reuse_cached_charging() {
+    for mismatch in [false, true] {
+        let mut worker = capacity_rate_worker(70);
+        let state = worker.status().state.unwrap();
+        script_reads(&mut worker, [state.clone(), state.clone(), state]);
+        if mismatch {
+            worker.provider.ignore_write = true;
+            assert!(
+                worker
+                    .write_firmware(ChargeMode::Inhibit, WriteAuthorization::Enforcement)
+                    .is_err()
+            );
+            assert_eq!(worker.mutation.read_back, MutationStep::Failed);
+        } else {
+            worker.engine.set_policy(BiosPolicy::MonitorOnly);
+            worker.restore_authorized = true;
+            worker
+                .write_firmware(ChargeMode::Auto, WriteAuthorization::Restore)
+                .unwrap();
+            assert_eq!(worker.mutation.read_back, MutationStep::Succeeded);
+        }
+        worker.tick(false).unwrap();
+        assert_eq!(
+            worker.status().charging.flow,
+            ChargeFlow::Held,
+            "mismatch {mismatch}"
+        );
+        assert!(
+            worker.status().rate.points.is_empty(),
+            "mismatch {mismatch}"
+        );
+        assert_eq!(worker.provider.writes.len(), 1);
+        assert!(worker.provider.scripted_reads.is_empty());
+    }
+}
+
+#[test]
+fn capacity_only_rate_read_error_epoch_does_not_reuse_cached_charging() {
+    let mut worker = capacity_rate_worker(50);
+    let before = worker.status();
+    worker.provider.fail_read = true;
+    assert!(worker.set_band(90).is_err());
+    worker.provider.fail_read = false;
+    script_reads(&mut worker, [before.state.clone().unwrap()]);
+    worker.tick(false).unwrap();
+    assert_eq!(worker.status().charging, before.charging);
+    assert_eq!(worker.rate_flow, ChargeFlow::Held);
+    assert!(worker.status().rate.points.is_empty());
+}
+
+#[test]
+fn capacity_only_invalid_noncharging_backward_and_gap_reads_still_reset_rate() {
+    for boundary in 0..5 {
+        let mut worker = capacity_rate_worker(50);
+        let before = worker.status();
+        let mut state = before.state.clone().unwrap();
+        match boundary {
+            0 => state.percent_known = false,
+            1 => state.percent = 101,
+            2 => state.ac_online = false,
+            3 => state.read_at_ms -= 1,
+            4 => state.read_at_ms += GAP_MS + 1,
+            _ => unreachable!(),
+        }
+        script_reads(&mut worker, [state]);
+        worker.set_band(90).unwrap();
+        assert_eq!(
+            worker.status().charging,
+            before.charging,
+            "boundary {boundary}"
+        );
+        assert!(
+            worker.status().rate.points.is_empty(),
+            "boundary {boundary}"
+        );
+    }
 }
 
 #[test]
@@ -541,6 +1220,7 @@ fn optional_inventory_failure_does_not_disable_charge_control() {
         Settings {
             stop: 80,
             policy: BiosPolicy::Always,
+            ..Settings::default()
         },
         save_ok,
         Store::disabled(),
@@ -631,6 +1311,80 @@ fn bios_edit_validates_fresh_metadata_then_reads_back() {
     assert!(succeeded(&result));
     assert_eq!(worker.provider.bios_writes, vec![id]);
     assert_eq!(worker.status().bios_controls[0].current, "Disable");
+}
+
+#[test]
+fn bios_pre_submit_provider_refusal_is_not_an_uncertain_write() {
+    let mut worker = worker(BiosPolicy::Always);
+    let inventory = bios_fixture();
+    let id = inventory.settings[0].id();
+    worker.inventory = Some(inventory.clone());
+    worker.provider.bios_inventory = Some(inventory);
+    worker.provider.bios_write_unavailable = true;
+
+    let result = response(&mut worker, |reply| Command::SetBiosSetting {
+        id,
+        expected_current: "Enable".into(),
+        value: "Disable".into(),
+        reply,
+    });
+
+    let Response::Error { code, .. } = result else {
+        panic!("expected a rejected mutation response");
+    };
+    assert_eq!(code, Some(Code::ProviderUnavailable));
+    assert_eq!(worker.mutation.firmware, MutationStep::NotAttempted);
+    assert!(!worker.mutation.completed);
+    assert!(worker.write_uncertain.is_none());
+    assert!(worker.provider.bios_writes.is_empty());
+}
+
+#[test]
+fn bios_pre_submit_interface_failure_uses_protocol_cause() {
+    let mut worker = worker(BiosPolicy::Always);
+    let inventory = bios_fixture();
+    let id = inventory.settings[0].id();
+    worker.inventory = Some(inventory.clone());
+    worker.provider.bios_inventory = Some(inventory);
+    worker.provider.bios_write_protocol = true;
+
+    let result = response(&mut worker, |reply| Command::SetBiosSetting {
+        id,
+        expected_current: "Enable".into(),
+        value: "Disable".into(),
+        reply,
+    });
+
+    let Response::Error { code, .. } = result else {
+        panic!("expected a rejected mutation response");
+    };
+    assert_eq!(code, Some(Code::FirmwareProtocol));
+    assert_eq!(worker.mutation.firmware, MutationStep::NotAttempted);
+    assert!(worker.write_uncertain.is_none());
+}
+
+#[test]
+fn bios_pre_submit_inventory_read_failure_uses_firmware_read_cause() {
+    let mut worker = worker(BiosPolicy::Always);
+    let inventory = bios_fixture();
+    let id = inventory.settings[0].id();
+    worker.inventory = Some(inventory.clone());
+    worker.provider.bios_inventory = Some(inventory);
+    worker.provider.bios_write_read_failure = true;
+
+    let result = response(&mut worker, |reply| Command::SetBiosSetting {
+        id,
+        expected_current: "Enable".into(),
+        value: "Disable".into(),
+        reply,
+    });
+
+    let Response::Error { code, .. } = result else {
+        panic!("expected a rejected mutation response");
+    };
+    assert_eq!(code, Some(Code::FirmwareRead));
+    assert_eq!(worker.mutation.firmware, MutationStep::NotAttempted);
+    assert!(worker.write_uncertain.is_none());
 }
 
 #[test]
@@ -743,6 +1497,7 @@ fn ready_worker_accepts_status_and_shuts_down() {
             Settings {
                 stop: 80,
                 policy: BiosPolicy::MonitorOnly,
+                ..Settings::default()
             },
             save_ok,
             Store::disabled(),

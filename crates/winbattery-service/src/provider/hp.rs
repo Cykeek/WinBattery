@@ -12,15 +12,21 @@
 //! provider always verifies with a read-back.
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winbattery_core::bios::{BiosInventory, BiosSetting};
 use winbattery_core::charge::{BiosRuntimeState, ChargeMode, ChargeState};
 use winbattery_core::classify::charge_features;
-use winbattery_core::provider::{Capabilities, ChargeControl, ProviderError};
+use winbattery_core::devlog::Level;
+use winbattery_core::health::HealthTelemetry;
+use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, ProviderError};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
-use crate::wmi::WmiConnection;
+use crate::wmi::{WmiConnection, WmiObject};
+
+#[path = "temperature.rs"]
+mod temperature;
 
 const HP_NAMESPACE: &str = r"root\wmi";
 const HP_BIOS_NAMESPACE: &str = r"root\HP\InstrumentedBIOS";
@@ -46,6 +52,7 @@ const MODE_AUTO: u32 = 0x0000;
 const MODE_INHIBIT: u32 = 0x0500;
 
 const INVENTORY_TTL_MS: u64 = 5 * 60 * 1000;
+const HEALTH_BUDGET: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 struct HpReply {
@@ -64,7 +71,205 @@ struct PowerTelemetry {
     charge_rate_mw: Option<i32>,
     remaining_mwh: Option<u32>,
     full_charge_mwh: Option<u32>,
+    remaining_seconds: Option<u32>,
     windows_code: Option<u16>,
+}
+
+#[derive(Clone)]
+struct HealthReading {
+    instance_name: String,
+    active: Option<bool>,
+    value: Option<u32>,
+    capabilities: Option<u32>,
+}
+
+impl HealthReading {
+    fn from_wmi(row: &WmiObject, field: &str) -> Self {
+        Self {
+            instance_name: row.get_string("InstanceName").unwrap_or_default(),
+            active: row.get_bool("Active").ok(),
+            value: row.get_u32(field).ok(),
+            capabilities: row.get_u32("Capabilities").ok(),
+        }
+    }
+}
+
+fn active_health_reading(rows: &[HealthReading]) -> Option<&HealthReading> {
+    if rows.iter().any(|row| row.active.is_none()) {
+        return None;
+    }
+    let mut active = rows.iter().filter(|row| row.active == Some(true));
+    let row = active.next()?;
+    (active.next().is_none() && !row.instance_name.trim().is_empty()).then_some(row)
+}
+
+fn health_from_readings(
+    design: &[HealthReading],
+    full: Option<&[HealthReading]>,
+    cycles: Option<&[HealthReading]>,
+    read_at_ms: u64,
+) -> Option<HealthTelemetry> {
+    let design = active_health_reading(design)?;
+    let matching_value = |rows: Option<&[HealthReading]>| {
+        let row = active_health_reading(rows?)?;
+        row.instance_name
+            .eq_ignore_ascii_case(&design.instance_name)
+            .then_some(row.value)
+            .flatten()
+            .filter(|value| (1..u32::MAX).contains(value))
+    };
+    let mwh = design
+        .capabilities
+        .is_some_and(|capabilities| capabilities & 0x4000_0000 == 0);
+    let health = HealthTelemetry {
+        designed_capacity_mwh: mwh
+            .then_some(design.value)
+            .flatten()
+            .filter(|value| (1..u32::MAX).contains(value)),
+        full_charge_capacity_mwh: mwh.then(|| matching_value(full)).flatten(),
+        cycles: matching_value(cycles),
+        read_at_ms,
+    };
+    (health.designed_capacity_mwh.is_some()
+        || health.full_charge_capacity_mwh.is_some()
+        || health.cycles.is_some())
+    .then_some(health)
+}
+
+struct HealthRequest {
+    deadline: Instant,
+    reply: SyncSender<Option<HealthTelemetry>>,
+}
+
+struct HealthReader {
+    requests: SyncSender<HealthRequest>,
+    pending: Option<Receiver<Option<HealthTelemetry>>>,
+}
+
+impl HealthReader {
+    fn spawn(mut read: impl FnMut(Instant) -> Option<HealthTelemetry> + Send + 'static) -> Self {
+        let (requests, receive) = mpsc::sync_channel::<HealthRequest>(1);
+        let _ = std::thread::Builder::new()
+            .name("battery-health".into())
+            .spawn(move || {
+                while let Ok(request) = receive.recv() {
+                    let health = if Instant::now() < request.deadline {
+                        read(request.deadline).filter(|_| Instant::now() < request.deadline)
+                    } else {
+                        None
+                    };
+                    let _ = request.reply.try_send(health);
+                }
+            });
+        Self {
+            requests,
+            pending: None,
+        }
+    }
+
+    fn read_until(&mut self, deadline: Instant) -> Option<HealthTelemetry> {
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Ok(_) | Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.requests
+            .try_send(HealthRequest { deadline, reply })
+            .ok()?;
+        match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(health) => health.filter(|_| Instant::now() < deadline),
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending = Some(receive);
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+fn read_health_until(deadline: Instant) -> Option<HealthTelemetry> {
+    let read_at_ms = now_ms();
+    let wmi = match WmiConnection::connect(HP_NAMESPACE) {
+        Ok(wmi) => wmi,
+        Err(error) => {
+            crate::log::warn(
+                "sensor.health_connect_failed",
+                format!("health WMI connect failed: {error}"),
+            );
+            return None;
+        }
+    };
+    let design = match wmi.query_until(
+        "SELECT DesignedCapacity, Capabilities, InstanceName, Active FROM BatteryStaticData",
+        deadline,
+    ) {
+        Ok(rows) => rows,
+        Err(error) => {
+            crate::log::warn(
+                "sensor.health_design_query_failed",
+                format!("designed-capacity query failed: {error}"),
+            );
+            return None;
+        }
+    };
+    let design: Vec<_> = design
+        .iter()
+        .map(|row| HealthReading::from_wmi(row, "DesignedCapacity"))
+        .collect();
+    if active_health_reading(&design).is_none() {
+        crate::log::detailed(
+            Level::Warn,
+            "sensor.health_no_active_reading",
+            "no active designed-capacity reading",
+            None,
+            None,
+            Some("error"),
+            serde_json::json!({"design_rows": design.len()}),
+        );
+        return None;
+    }
+    let full = match wmi.query_until(
+        "SELECT FullChargedCapacity, InstanceName, Active FROM BatteryFullChargedCapacity",
+        deadline,
+    ) {
+        Ok(rows) => Some(rows),
+        Err(error) => {
+            crate::log::warn(
+                "sensor.health_full_query_failed",
+                format!("full-charge capacity query failed: {error}"),
+            );
+            None
+        }
+    };
+    let full: Option<Vec<_>> = full.map(|rows| {
+        rows.iter()
+            .map(|row| HealthReading::from_wmi(row, "FullChargedCapacity"))
+            .collect()
+    });
+    let cycles = match wmi.query_until(
+        "SELECT CycleCount, InstanceName, Active FROM BatteryCycleCount",
+        deadline,
+    ) {
+        Ok(rows) => Some(rows),
+        Err(error) => {
+            crate::log::warn(
+                "sensor.health_cycles_query_failed",
+                format!("cycle-count query failed: {error}"),
+            );
+            None
+        }
+    };
+    let cycles: Option<Vec<_>> = cycles.map(|rows| {
+        rows.iter()
+            .map(|row| HealthReading::from_wmi(row, "CycleCount"))
+            .collect()
+    });
+    health_from_readings(&design, full.as_deref(), cycles.as_deref(), read_at_ms)
 }
 
 pub struct HpProvider {
@@ -73,6 +278,8 @@ pub struct HpProvider {
     cimv2: WmiConnection,
     int_instance_path: String,
     cached_inventory: Option<(BiosInventory, u64)>,
+    health_reader: HealthReader,
+    temperature_reader: Option<temperature::TemperatureReader>,
 }
 
 impl HpProvider {
@@ -111,7 +318,16 @@ impl HpProvider {
         }
         let wmi = WmiConnection::connect(HP_NAMESPACE)
             .map_err(|e| ProviderError::Unavailable(format!("root\\wmi: {e}")))?;
-        let bios_wmi = WmiConnection::connect(HP_BIOS_NAMESPACE).ok();
+        let bios_wmi = match WmiConnection::connect(HP_BIOS_NAMESPACE) {
+            Ok(connection) => Some(connection),
+            Err(error) => {
+                crate::log::warn(
+                    "provider.bios_namespace_unavailable",
+                    format!("HP BIOS namespace unavailable: {error}"),
+                );
+                None
+            }
+        };
 
         let instances = wmi
             .query("SELECT __PATH FROM hpqBIntM")
@@ -130,12 +346,25 @@ impl HpProvider {
             ));
         }
 
+        let temperature_reader = temperature::TemperatureReader::new();
+        if temperature_reader.is_none() {
+            crate::log::warn(
+                "sensor.temperature_reader_unavailable",
+                "battery temperature reader slot unavailable in this process",
+            );
+        }
+        crate::log::info(
+            "provider.detected",
+            "HP charge-control provider matched a verified profile",
+        );
         Ok(Self {
             wmi,
             bios_wmi,
             cimv2,
             int_instance_path,
             cached_inventory: None,
+            health_reader: HealthReader::spawn(read_health_until),
+            temperature_reader,
         })
     }
 
@@ -255,17 +484,35 @@ impl HpProvider {
         let mut charge_rate_mw = None;
         let mut remaining_mwh = None;
 
-        if let Ok(rows) = self.wmi.query(
+        match self.wmi.query(
             "SELECT PowerOnline, Charging, Discharging, ChargeRate, RemainingCapacity FROM BatteryStatus",
         ) {
-            if let Some(row) = rows.first() {
-                if let Ok(wmi_ac) = row.get_bool("PowerOnline") {
-                    ac_online = wmi_ac;
+            Ok(rows) => {
+                if let Some(row) = rows.first() {
+                    if let Ok(wmi_ac) = row.get_bool("PowerOnline") {
+                        ac_online = wmi_ac;
+                    } else {
+                        crate::log::warn(
+                            "sensor.battery_status_field_missing",
+                            "BatteryStatus.PowerOnline missing or wrong type; keeping GetSystemPowerStatus value",
+                        );
+                    }
+                    charging = row.get_bool("Charging").unwrap_or(false);
+                    discharging = row.get_bool("Discharging").unwrap_or(false);
+                    charge_rate_mw = row.get_u32("ChargeRate").ok().map(|v| v as i32);
+                    remaining_mwh = row.get_u32("RemainingCapacity").ok();
+                } else {
+                    crate::log::warn(
+                        "sensor.battery_status_empty",
+                        "BatteryStatus query returned no rows; keeping GetSystemPowerStatus values",
+                    );
                 }
-                charging = row.get_bool("Charging").unwrap_or(false);
-                discharging = row.get_bool("Discharging").unwrap_or(false);
-                charge_rate_mw = row.get_u32("ChargeRate").ok().map(|v| v as i32);
-                remaining_mwh = row.get_u32("RemainingCapacity").ok();
+            }
+            Err(error) => {
+                crate::log::warn(
+                    "sensor.battery_status_query_failed",
+                    format!("BatteryStatus query failed: {error}; keeping GetSystemPowerStatus values"),
+                );
             }
         }
 
@@ -273,16 +520,29 @@ impl HpProvider {
         // firmware bit so a disagreement is visible instead of averaged away.
         let mut windows_code = None;
         let mut full_charge_mwh = None;
-        if let Ok(rows) = self
+        match self
             .cimv2
             .query("SELECT BatteryStatus, FullChargeCapacity FROM Win32_Battery")
         {
-            if let Some(row) = rows.first() {
-                windows_code = row.get_u32("BatteryStatus").ok().map(|code| code as u16);
-                full_charge_mwh = row
-                    .get_u32("FullChargeCapacity")
-                    .ok()
-                    .filter(|capacity| *capacity > 1_000);
+            Ok(rows) => {
+                if let Some(row) = rows.first() {
+                    windows_code = row.get_u32("BatteryStatus").ok().map(|code| code as u16);
+                    full_charge_mwh = row
+                        .get_u32("FullChargeCapacity")
+                        .ok()
+                        .filter(|capacity| *capacity > 1_000);
+                } else {
+                    crate::log::warn(
+                        "sensor.windows_battery_empty",
+                        "Win32_Battery query returned no rows",
+                    );
+                }
+            }
+            Err(error) => {
+                crate::log::warn(
+                    "sensor.windows_battery_query_failed",
+                    format!("Win32_Battery query failed: {error}"),
+                );
             }
         }
 
@@ -295,6 +555,7 @@ impl HpProvider {
             charge_rate_mw,
             remaining_mwh,
             full_charge_mwh,
+            remaining_seconds: remaining_seconds(&status).filter(|_| !ac_online && !charging),
             windows_code,
         })
     }
@@ -452,13 +713,29 @@ impl ChargeControl for HpProvider {
             quirks.push("initial-auto".to_string());
         }
 
-        Ok(Capabilities {
+        let capabilities = Capabilities {
             provider: "hp-hpqbiosint4".to_string(),
             supports_inhibit: true,
             supports_auto: true,
             requires_ac: false,
             quirks,
-        })
+        };
+        crate::log::detailed(
+            Level::Info,
+            "provider.probe",
+            "charge-control provider probe completed",
+            None,
+            None,
+            Some("ok"),
+            serde_json::json!({
+                "provider": capabilities.provider,
+                "supports_auto": capabilities.supports_auto,
+                "supports_inhibit": capabilities.supports_inhibit,
+                "requires_ac": capabilities.requires_ac,
+                "quirks_count": capabilities.quirks.len(),
+            }),
+        );
+        Ok(capabilities)
     }
 
     fn read(&mut self) -> Result<ChargeState, ProviderError> {
@@ -466,6 +743,10 @@ impl ChargeControl for HpProvider {
         let reply = self.call(COMMAND_READ, MODE_AUTO)?;
         let mode = Self::parse_mode(&reply)?;
         let bios = self.bios_runtime();
+        let temperature = self
+            .temperature_reader
+            .as_mut()
+            .and_then(temperature::TemperatureReader::poll);
 
         Ok(ChargeState {
             mode,
@@ -477,6 +758,9 @@ impl ChargeControl for HpProvider {
             charge_rate_mw: power.charge_rate_mw,
             remaining_mwh: power.remaining_mwh,
             full_charge_mwh: power.full_charge_mwh,
+            remaining_seconds: power.remaining_seconds,
+            battery_temperature_celsius: temperature.map(|(value, _)| value),
+            battery_temperature_read_at_ms: temperature.map(|(_, read_at_ms)| read_at_ms),
             windows_code: power.windows_code,
             bios,
             read_at_ms: now_ms(),
@@ -494,6 +778,11 @@ impl ChargeControl for HpProvider {
         Ok(())
     }
 
+    fn read_health(&mut self) -> Option<HealthTelemetry> {
+        self.health_reader
+            .read_until(Instant::now() + HEALTH_BUDGET)
+    }
+
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
         self.inventory(true)
     }
@@ -503,53 +792,54 @@ impl ChargeControl for HpProvider {
         id: &str,
         expected_current: &str,
         value: &str,
-    ) -> Result<(), ProviderError> {
-        let inventory = self.inventory(true)?;
+    ) -> Result<(), BiosWriteError> {
+        let inventory = self.inventory(true).map_err(BiosWriteError::NotSubmitted)?;
         let setting = inventory
             .resolve_edit(id, expected_current, value)
-            .map_err(ProviderError::Write)?;
+            .map_err(|error| BiosWriteError::NotSubmitted(ProviderError::Write(error)))?;
         let name = setting.name.clone();
-        let bios = self
-            .bios_wmi
-            .as_ref()
-            .ok_or_else(|| ProviderError::Unavailable("BIOS interface unavailable".into()))?;
+        let bios = self.bios_wmi.as_ref().ok_or_else(|| {
+            BiosWriteError::NotSubmitted(ProviderError::Unavailable(
+                "BIOS interface unavailable".into(),
+            ))
+        })?;
         let interface = bios
             .get_object("HP_BIOSSettingInterface")
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Unavailable(e.to_string())))?;
         let (signature, _) = interface
             .get_method("SetBIOSSetting")
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         let parameters = signature
             .spawn_instance()
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         parameters
             .put_string("Name", &name)
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         parameters
             .put_string("Value", value)
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         let rows = bios
             .query("SELECT __PATH FROM HP_BIOSSettingInterface")
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Unavailable(e.to_string())))?;
         if rows.len() != 1 {
-            return Err(ProviderError::Write(
+            return Err(BiosWriteError::NotSubmitted(ProviderError::Protocol(
                 "BIOS interface instance is missing or ambiguous".into(),
-            ));
+            )));
         }
         let path = rows[0]
             .get_string("__PATH")
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         let result = bios
             .exec_method(&path, "SetBIOSSetting", &parameters)
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::Submitted(ProviderError::Write(e.to_string())))?;
         self.cached_inventory = None;
         let code = result
             .get_u32("Return")
-            .map_err(|e| ProviderError::Write(e.to_string()))?;
+            .map_err(|e| BiosWriteError::Submitted(ProviderError::Write(e.to_string())))?;
         if code != 0 {
-            return Err(ProviderError::Write(format!(
+            return Err(BiosWriteError::Submitted(ProviderError::Write(format!(
                 "SetBIOSSetting returned {code}; no retry performed"
-            )));
+            ))));
         }
         Ok(())
     }
@@ -635,9 +925,170 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn remaining_seconds(status: &SYSTEM_POWER_STATUS) -> Option<u32> {
+    (status.ACLineStatus == 0
+        && status.BatteryFlag & !7 == 0
+        && status.BatteryLifePercent <= 100
+        && status.BatteryLifeTime != u32::MAX)
+        .then_some(status.BatteryLifeTime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temperature_timestamp_survives_wire_roundtrip_and_old_states_default_unknown() {
+        let mut state = ChargeState::unknown(20_000);
+        state.battery_temperature_celsius = Some(25.0);
+        state.battery_temperature_read_at_ms = Some(10_999);
+        let mut json = serde_json::to_value(&state).unwrap();
+        let decoded: ChargeState = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(decoded.battery_temperature_read_at_ms, Some(10_999));
+        assert_eq!(decoded.read_at_ms, 20_000);
+        json.as_object_mut()
+            .unwrap()
+            .remove("battery_temperature_read_at_ms");
+        let old: ChargeState = serde_json::from_value(json).unwrap();
+        assert_eq!(old.battery_temperature_read_at_ms, None);
+        assert_eq!(old.battery_temperature_celsius, Some(25.0));
+        eprintln!(
+            "runtime-stats-20261206-temperature-age-r2 wire timestamp=10999 state=20000 legacy timestamp=None"
+        );
+    }
+
+    #[test]
+    fn runtime_estimate_requires_known_discharging_battery_and_finite_os_seconds() {
+        let mut status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 0,
+            BatteryFlag: 1,
+            BatteryLifePercent: 50,
+            BatteryLifeTime: 3_600,
+            ..Default::default()
+        };
+        assert_eq!(remaining_seconds(&status), Some(3_600));
+        status.BatteryLifeTime = 0;
+        assert_eq!(remaining_seconds(&status), Some(0));
+        status.BatteryLifeTime = u32::MAX;
+        assert_eq!(remaining_seconds(&status), None);
+        status.BatteryLifeTime = 3_600;
+        for ac in [1, 255] {
+            status.ACLineStatus = ac;
+            assert_eq!(remaining_seconds(&status), None);
+        }
+        status.ACLineStatus = 0;
+        for flag in [8, 16, 32, 64, 128, 255] {
+            status.BatteryFlag = flag;
+            assert_eq!(remaining_seconds(&status), None);
+        }
+        status.BatteryFlag = 1;
+        status.BatteryLifePercent = 255;
+        assert_eq!(remaining_seconds(&status), None);
+        eprintln!("runtime-stats-20261205-r1 runtime success=3600s unknown/MAX/AC/invalid=None");
+    }
+
+    #[test]
+    fn delayed_health_provider_never_blocks_control_or_queues_another_request() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use std::time::{Duration, Instant};
+
+        let (started_send, started_receive) = mpsc::sync_channel(1);
+        let (release_send, release_receive) = mpsc::sync_channel(1);
+        let (finished_send, finished_receive) = mpsc::sync_channel(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&calls);
+        let mut reader = HealthReader::spawn(move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let _ = started_send.send(());
+            let _ = release_receive.recv();
+            let _ = finished_send.send(());
+            Some(HealthTelemetry {
+                designed_capacity_mwh: Some(40_000),
+                full_charge_capacity_mwh: Some(32_000),
+                cycles: Some(181),
+                read_at_ms: now_ms(),
+            })
+        });
+        let started = Instant::now();
+        assert!(reader.read_until(started + HEALTH_BUDGET).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        started_receive
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            reader
+                .read_until(Instant::now() + Duration::from_secs(1))
+                .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(reader.pending.as_ref().unwrap().try_recv().is_err());
+        release_send.send(()).unwrap();
+        finished_receive
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            reader
+                .pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn exhausted_health_request_never_calls_optional_provider() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&calls);
+        let mut reader = HealthReader::spawn(move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert!(
+            reader
+                .read_until(Instant::now() - Duration::from_secs(1))
+                .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(reader.pending.is_none());
+    }
+
+    #[test]
+    fn isolated_health_reader_preserves_partial_evidence_and_reports_failure_as_unknown() {
+        let mut reads = 0;
+        let mut reader = HealthReader::spawn(move |_| {
+            reads += 1;
+            (reads == 1).then_some(HealthTelemetry {
+                designed_capacity_mwh: None,
+                full_charge_capacity_mwh: None,
+                cycles: Some(181),
+                read_at_ms: 1_000,
+            })
+        });
+        let health = reader
+            .read_until(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(health.percent(), None);
+        assert_eq!(health.cycles, Some(181));
+        assert_eq!(health.read_at_ms, 1_000);
+        assert!(
+            reader
+                .read_until(Instant::now() + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(reader.pending.is_none());
+    }
 
     fn reply(phase: u8) -> HpReply {
         HpReply {
@@ -645,6 +1096,123 @@ mod tests {
             sign: PASS.to_vec(),
             data: vec![phase, 0xFF, 0x00, 0x00],
         }
+    }
+
+    fn pack(name: &str, value: Option<u32>) -> HealthReading {
+        HealthReading {
+            instance_name: name.into(),
+            active: Some(true),
+            value,
+            capabilities: Some(0x8000_0000),
+        }
+    }
+
+    #[test]
+    fn health_requires_one_active_matching_pack_and_known_units() {
+        let mut design = pack("test-pack", Some(40_000));
+        let full = pack("TEST-PACK", Some(44_000));
+        let cycle = pack("test-pack", Some(181));
+        let read = |design: &HealthReading| {
+            health_from_readings(
+                std::slice::from_ref(design),
+                Some(std::slice::from_ref(&full)),
+                Some(std::slice::from_ref(&cycle)),
+                1_000,
+            )
+        };
+        let health = read(&design).unwrap();
+        assert_eq!(health.percent(), Some(110.0));
+        assert_eq!(health.cycles, Some(181));
+        for capabilities in [None, Some(0xC000_0000)] {
+            design.capabilities = capabilities;
+            let health = read(&design).unwrap();
+            assert_eq!(health.percent(), None);
+            assert_eq!(health.designed_capacity_mwh, None);
+            assert_eq!(health.full_charge_capacity_mwh, None);
+            assert_eq!(health.cycles, Some(181));
+        }
+    }
+
+    #[test]
+    fn health_ambiguity_mismatch_and_unknown_identity_never_merge_packs() {
+        let design = pack("test-pack", Some(40_000));
+        let full = pack("test-pack", Some(32_000));
+        let cycle = pack("test-pack", Some(181));
+        for invalid in [
+            vec![],
+            vec![pack("", Some(40_000))],
+            vec![pack("other-pack", Some(40_000)), design.clone()],
+            vec![HealthReading {
+                active: None,
+                ..design.clone()
+            }],
+            vec![HealthReading {
+                active: Some(false),
+                ..design.clone()
+            }],
+        ] {
+            assert!(
+                health_from_readings(
+                    &invalid,
+                    Some(std::slice::from_ref(&full)),
+                    Some(std::slice::from_ref(&cycle)),
+                    1_000
+                )
+                .is_none()
+            );
+        }
+        let health = health_from_readings(
+            std::slice::from_ref(&design),
+            Some(&[pack("other-pack", Some(32_000))]),
+            Some(std::slice::from_ref(&cycle)),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(health.percent(), None);
+        assert_eq!(health.cycles, Some(181));
+        let health = health_from_readings(
+            &[design],
+            Some(&[full.clone(), full]),
+            Some(&[pack("other-pack", Some(181))]),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(health.full_charge_capacity_mwh, None);
+        assert_eq!(health.cycles, None);
+    }
+
+    #[test]
+    fn health_partial_reads_keep_cycles_independent_and_zero_unknown() {
+        let design = pack("test-pack", Some(40_000));
+        let health = health_from_readings(
+            std::slice::from_ref(&design),
+            None,
+            Some(&[pack("test-pack", Some(181))]),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(health.percent(), None);
+        assert_eq!(health.cycles, Some(181));
+        for cycles in [None, Some(0), Some(u32::MAX)] {
+            let health = health_from_readings(
+                std::slice::from_ref(&design),
+                Some(&[pack("test-pack", Some(32_000))]),
+                Some(&[pack("test-pack", cycles)]),
+                1_000,
+            )
+            .unwrap();
+            assert_eq!(health.percent(), Some(80.0));
+            assert_eq!(health.cycles, None);
+        }
+        let health = health_from_readings(
+            &[design],
+            Some(&[pack("test-pack", Some(32_000))]),
+            None,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(health.percent(), Some(80.0));
+        assert_eq!(health.cycles, None);
     }
 
     #[test]

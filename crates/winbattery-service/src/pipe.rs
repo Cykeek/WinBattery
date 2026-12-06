@@ -13,11 +13,12 @@ use std::io;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{Semaphore, oneshot};
+use winbattery_core::devlog::Level;
 use winbattery_core::ipc::{PIPE_NAME, Request, Response};
 use windows::Win32::Foundation::{HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -56,10 +57,15 @@ pub async fn serve(
     loop {
         server.connect().await?;
         let connected = server;
+        crate::log::debug("ipc.connection_accepted", "pipe connection accepted");
 
         let permit = match slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                crate::log::warn(
+                    "ipc.capacity_refused",
+                    "pipe connection capacity reached; connection refused",
+                );
                 // At capacity: refuse this client instead of spawning more work.
                 drop(connected);
                 server = create_pipe(&acl)?;
@@ -151,7 +157,7 @@ fn account_sid(account: &str) -> Result<String, String> {
             &mut domain_size,
             &mut kind,
         )
-        .map_err(|error| format!("LookupAccountName({account}): {error}"))?;
+        .map_err(|error| format!("LookupAccountName: {error}"))?;
 
         let mut string_sid = windows::core::PWSTR::null();
         ConvertSidToStringSidW(
@@ -236,6 +242,7 @@ async fn handle_connection_with_read_timeout(
     commands: mpsc::SyncSender<Command>,
     read_timeout: Duration,
 ) -> io::Result<()> {
+    let started = Instant::now();
     let mut length = [0u8; 4];
     tokio::time::timeout(read_timeout, pipe.read_exact(&mut length))
         .await
@@ -248,6 +255,10 @@ async fn handle_connection_with_read_timeout(
             "invalid request frame",
         ));
     }
+    crate::log::debug(
+        "ipc.frame_header",
+        format!("request frame length {length} bytes"),
+    );
 
     let mut body = vec![0u8; length];
     tokio::time::timeout(read_timeout, pipe.read_exact(&mut body))
@@ -256,9 +267,33 @@ async fn handle_connection_with_read_timeout(
 
     let request: Request = serde_json::from_slice(&body)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (request_name, request_fields) = request_summary(&request);
+    crate::log::detailed(
+        Level::Debug,
+        "ipc.request_received",
+        "pipe request received",
+        None,
+        None,
+        None,
+        request_fields.clone(),
+    );
     let response = dispatch(request, &commands).await;
+    let (kind, response_code) = response_kind(&response);
     let bytes = serde_json::to_vec(&response)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut handled_fields = request_fields;
+    if let Some(object) = handled_fields.as_object_mut() {
+        object.insert("response".into(), serde_json::json!(kind));
+    }
+    crate::log::detailed(
+        Level::Info,
+        "ipc.request_handled",
+        "pipe request handled",
+        response_code,
+        Some(started.elapsed().as_millis() as u64),
+        Some(kind),
+        handled_fields,
+    );
 
     let write = async {
         pipe.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
@@ -268,7 +303,65 @@ async fn handle_connection_with_read_timeout(
     tokio::time::timeout(WRITE_TIMEOUT, write)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reply write timed out"))??;
+    crate::log::detailed(
+        Level::Info,
+        "ipc.reply_sent",
+        "pipe reply sent",
+        None,
+        Some(started.elapsed().as_millis() as u64),
+        Some("ok"),
+        serde_json::json!({"request": request_name, "response": kind, "bytes": bytes.len()}),
+    );
     Ok(())
+}
+
+fn request_summary(request: &Request) -> (&'static str, serde_json::Value) {
+    let mut fields = serde_json::Map::new();
+    let name = match request {
+        Request::Ping => "ping",
+        Request::GetStatus => "get_status",
+        Request::GetDiagnostics => "get_diagnostics",
+        Request::SetBand { stop } => {
+            fields.insert("stop".into(), serde_json::json!(stop));
+            "set_band"
+        }
+        Request::SetPolicy { policy } => {
+            fields.insert("policy".into(), serde_json::json!(format!("{policy:?}")));
+            "set_policy"
+        }
+        Request::SetDrainWindow { minutes } => {
+            fields.insert("minutes".into(), serde_json::json!(minutes));
+            "set_drain_window"
+        }
+        Request::ResolveConflict { resolution } => {
+            fields.insert(
+                "resolution".into(),
+                serde_json::json!(format!("{resolution:?}")),
+            );
+            "resolve_conflict"
+        }
+        Request::RestoreAuto => "restore_auto",
+        Request::ApplyOnce => "apply_once",
+        Request::SetBiosSetting { id, .. } => {
+            fields.insert("setting_id".into(), serde_json::json!(id));
+            "set_bios_setting"
+        }
+        Request::ExportDiagnostics => "export_diagnostics",
+    };
+    fields.insert("request".into(), serde_json::json!(name));
+    (name, serde_json::Value::Object(fields))
+}
+
+fn response_kind(response: &Response) -> (&'static str, Option<String>) {
+    match response {
+        Response::Pong => ("pong", None),
+        Response::Status(_) => ("status", None),
+        Response::Diagnostics(_) => ("diagnostics", None),
+        Response::Ok => ("ok", None),
+        Response::Mutation(outcome) => ("mutation", outcome.code.map(|code| format!("{code:?}"))),
+        Response::Exported { .. } => ("exported", None),
+        Response::Error { code, .. } => ("error", code.map(|code| format!("{code:?}"))),
+    }
 }
 
 async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Response {
@@ -279,6 +372,7 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
         Request::GetDiagnostics => Command::Diagnostics(reply),
         Request::SetBand { stop } => Command::SetBand { stop, reply },
         Request::SetPolicy { policy } => Command::SetPolicy { policy, reply },
+        Request::SetDrainWindow { minutes } => Command::SetDrainWindow { minutes, reply },
         Request::ResolveConflict { resolution } => Command::Resolve { resolution, reply },
         Request::RestoreAuto => Command::RestoreAuto { reply },
         Request::ApplyOnce => Command::ApplyOnce { reply },
@@ -298,25 +392,46 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
     match commands.try_send(command) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_)) => {
+            crate::log::warn(
+                "ipc.worker_queue_full",
+                "service worker queue is full; request refused",
+            );
             return Response::Error {
                 message: "service worker queue is full".to_string(),
+                code: Some(winbattery_core::error_codes::DiagnosticCode::WorkerBusy),
             };
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
+            crate::log::warn(
+                "ipc.worker_unavailable",
+                "service worker is unavailable; request refused",
+            );
             return Response::Error {
                 message: "service worker is unavailable".to_string(),
+                code: Some(winbattery_core::error_codes::DiagnosticCode::WorkerUnavailable),
             };
         }
     }
 
     match tokio::time::timeout(WORKER_REPLY_TIMEOUT, response).await {
         Ok(Ok(response)) => response,
-        Err(_) => Response::Error {
-            message: "service worker response timed out".to_string(),
-        },
-        Ok(Err(error)) => Response::Error {
-            message: format!("service worker dropped the request: {error}"),
-        },
+        Err(_) => {
+            crate::log::error("ipc.worker_timeout", "service worker response timed out");
+            Response::Error {
+                message: "service worker response timed out".to_string(),
+                code: Some(winbattery_core::error_codes::DiagnosticCode::WorkerTimeout),
+            }
+        }
+        Ok(Err(error)) => {
+            crate::log::error(
+                "ipc.worker_dropped",
+                format!("service worker dropped the request: {error}"),
+            );
+            Response::Error {
+                message: format!("service worker dropped the request: {error}"),
+                code: Some(winbattery_core::error_codes::DiagnosticCode::WorkerDropped),
+            }
+        }
     }
 }
 
@@ -444,6 +559,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_window_dispatch_preserves_the_requested_minutes() {
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let request = tokio::spawn(async move {
+            dispatch(Request::SetDrainWindow { minutes: 5 }, &commands).await
+        });
+        let command = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
+            .await
+            .unwrap();
+        match command {
+            Command::SetDrainWindow { minutes, reply } => {
+                assert_eq!(minutes, 5);
+                let _ = reply.send(Response::Ok);
+            }
+            _ => panic!("expected drain-window command"),
+        }
+        assert!(matches!(request.await.unwrap(), Response::Ok));
+    }
+
+    #[tokio::test]
     async fn apply_once_dispatches_to_the_worker() {
         let (commands, receiver) = mpsc::sync_channel(16);
         let request = tokio::spawn(async move { dispatch(Request::ApplyOnce, &commands).await });
@@ -499,14 +633,14 @@ mod tests {
         commands.send(Command::Shutdown).unwrap();
         assert!(matches!(
             dispatch(Request::ApplyOnce, &commands).await,
-            Response::Error { message } if message == "service worker queue is full"
+            Response::Error { message, .. } if message == "service worker queue is full"
         ));
 
         let (commands, receiver) = mpsc::sync_channel(1);
         drop(receiver);
         assert!(matches!(
             dispatch(Request::ApplyOnce, &commands).await,
-            Response::Error { message } if message == "service worker is unavailable"
+            Response::Error { message, .. } if message == "service worker is unavailable"
         ));
     }
 }
