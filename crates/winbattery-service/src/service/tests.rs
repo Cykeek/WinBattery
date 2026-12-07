@@ -360,6 +360,7 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         last_state: Some(state),
         health: None,
         health_attempt_at_ms: None,
+        health_failure_logged: None,
         last_error: None,
         last_error_code: None,
         events: vec![],

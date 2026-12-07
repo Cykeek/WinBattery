@@ -697,6 +697,9 @@ impl WinBattery {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.startup == Startup::Starting {
+            return;
+        }
         let epoch = self.replies.begin();
         self.busy = true;
         cx.notify();
@@ -895,12 +898,13 @@ impl WinBattery {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let epoch =
-                    match this.update(cx, |this, _| (!this.busy).then(|| this.replies.begin())) {
-                        Ok(Some(epoch)) => epoch,
-                        Ok(None) => continue,
-                        Err(_) => break,
-                    };
+                let epoch = match this.update(cx, |this, _| {
+                    (!this.busy && this.startup != Startup::Starting).then(|| this.replies.begin())
+                }) {
+                    Ok(Some(epoch)) => epoch,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
                 let result = cx
                     .background_executor()
                     .spawn(async {

@@ -8,6 +8,8 @@ pub(super) type ReadFailure = (&'static str, i64);
 
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(10);
 const QUERY_BUDGET: Duration = Duration::from_secs(1);
+const TEMPERATURE_UNSUPPORTED_DETAIL: i64 = -2147024895;
+const UNSUPPORTED_RECHECK: Duration = Duration::from_secs(3600);
 
 fn temperature_celsius(raw: u32) -> Option<f32> {
     let celsius = raw as f64 / 10.0 - 273.15;
@@ -36,6 +38,30 @@ fn classify_raw_failure(raw: u32) -> ReadFailure {
     } else {
         ("temperature_raw_implausible", raw as i64)
     }
+}
+
+struct FailureGate {
+    last: Option<ReadFailure>,
+}
+
+impl FailureGate {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    fn failure(&mut self, failure: ReadFailure) -> bool {
+        let changed = self.last != Some(failure);
+        self.last = Some(failure);
+        changed
+    }
+
+    fn success(&mut self) {
+        self.last = None;
+    }
+}
+
+fn unsupported_temperature(failure: ReadFailure) -> bool {
+    failure.0 == "temperature_query_failed" && failure.1 == TEMPERATURE_UNSUPPORTED_DETAIL
 }
 
 fn log_sample(sample: &Sample, elapsed: Duration) {
@@ -347,6 +373,45 @@ mod tests {
         );
         eprintln!("devlog temperature raw failures classified zero/unknown/implausible");
     }
+
+    #[test]
+    fn unsupported_temperature_is_not_queried_on_every_poll() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut reader = TemperatureReader::spawn(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(("temperature_query_failed", -2147024895))
+        });
+        for _ in 0..3 {
+            reader.poll();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        reader.poll();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        eprintln!("devlog unsupported temperature polled 4x provider calls=1");
+    }
+
+    #[test]
+    fn temperature_failure_gate_logs_only_state_changes() {
+        let unsupported = ("temperature_query_failed", -2147024895);
+        assert!(unsupported_temperature(unsupported));
+        assert!(!unsupported_temperature(("tag_query_failed", -2147024895)));
+        assert!(!unsupported_temperature(("temperature_query_failed", 5)));
+        let mut gate = FailureGate::new();
+        assert!(gate.failure(unsupported));
+        assert!(!gate.failure(unsupported));
+        assert!(gate.failure(("deadline_exceeded", 0)));
+        gate.success();
+        assert!(gate.failure(unsupported));
+        eprintln!(
+            "devlog temperature failure gate first/change/recovery logged repeats suppressed"
+        );
+    }
 }
 
 struct ReaderSlot;
@@ -393,16 +458,38 @@ impl TemperatureReader {
         let _ = std::thread::Builder::new()
             .name("battery-temperature".into())
             .spawn(move || {
+                let mut gate = FailureGate::new();
+                let mut unsupported: Option<(ReadFailure, Instant)> = None;
                 while let Ok(requested_at) = receive.recv() {
-                    let deadline = requested_at + QUERY_BUDGET;
                     let started = Instant::now();
-                    let result = if started < deadline {
-                        read(deadline)
-                    } else {
-                        Err(("request_expired_before_start", 0))
+                    let sample = match unsupported {
+                        Some((failure, since)) if since.elapsed() < UNSUPPORTED_RECHECK => Sample {
+                            requested_at,
+                            value: None,
+                            failure: Some(failure),
+                        },
+                        _ => {
+                            unsupported = None;
+                            let deadline = requested_at + QUERY_BUDGET;
+                            let result = if started < deadline {
+                                read(deadline)
+                            } else {
+                                Err(("request_expired_before_start", 0))
+                            };
+                            if let Err(failure) = result
+                                && unsupported_temperature(failure)
+                            {
+                                unsupported = Some((failure, Instant::now()));
+                            }
+                            Sample::completed(requested_at, result, Instant::now())
+                        }
                     };
-                    let sample = Sample::completed(requested_at, result, Instant::now());
-                    log_sample(&sample, started.elapsed());
+                    if sample.value.is_some() {
+                        gate.success();
+                        log_sample(&sample, started.elapsed());
+                    } else if gate.failure(sample.failure.unwrap_or(("unknown", 0))) {
+                        log_sample(&sample, started.elapsed());
+                    }
                     if reply.try_send(sample).is_err() {
                         break;
                     }

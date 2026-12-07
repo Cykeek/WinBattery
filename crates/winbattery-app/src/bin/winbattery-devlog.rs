@@ -15,15 +15,28 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
+const TAIL_BYTES: u64 = 64 * 1024;
+const STALE_AFTER: Duration = Duration::from_secs(120);
+
 struct Tail {
     label: &'static str,
     path: PathBuf,
     offset: u64,
     waiting: bool,
+    positioned: bool,
+    stale_reported: bool,
 }
 
 fn next_offset(current: u64, len: u64) -> u64 {
     if len < current { 0 } else { current }
+}
+
+fn initial_offset(len: u64, sample: &[u8]) -> u64 {
+    let start = len.saturating_sub(sample.len() as u64);
+    match sample.iter().position(|byte| *byte == b'\n') {
+        Some(index) => start + index as u64 + 1,
+        None => len,
+    }
 }
 
 impl Tail {
@@ -33,6 +46,8 @@ impl Tail {
             path,
             offset: 0,
             waiting: false,
+            positioned: false,
+            stale_reported: false,
         }
     }
 
@@ -60,7 +75,39 @@ impl Tail {
                 self.path.display()
             ));
         }
-        let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let meta = file.metadata().ok();
+        let len = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        if !self.positioned {
+            self.positioned = true;
+            if len > TAIL_BYTES {
+                use std::io::Seek;
+                let _ = file.seek(std::io::SeekFrom::Start(len - TAIL_BYTES));
+                let mut sample = Vec::new();
+                let _ = file.read_to_end(&mut sample);
+                self.offset = initial_offset(len, &sample);
+                lines.push(format!(
+                    "[{}] showing only the last {TAIL_BYTES} bytes of {} ({len} bytes total); earlier lines skipped",
+                    self.label,
+                    self.path.display()
+                ));
+            }
+            if !self.stale_reported
+                && let Some(modified) = meta.and_then(|meta| meta.modified().ok())
+            {
+                let age = std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or_default();
+                if age > STALE_AFTER {
+                    self.stale_reported = true;
+                    lines.push(format!(
+                        "[{}] {} not updated for {}s; the writer may not be running a dev-logs build",
+                        self.label,
+                        self.path.display(),
+                        age.as_secs()
+                    ));
+                }
+            }
+        }
         let resumed = next_offset(self.offset, len);
         if resumed != self.offset {
             self.offset = resumed;
@@ -325,6 +372,39 @@ mod tests {
         assert_eq!(next_offset(500, 200), 0);
         assert_eq!(next_offset(200, 500), 200);
         assert_eq!(next_offset(200, 200), 200);
+    }
+
+    #[test]
+    fn initial_offset_skips_the_partial_first_line() {
+        assert_eq!(initial_offset(100, b"abc\ndef\n"), 96);
+        assert_eq!(initial_offset(100, b"no-newline"), 100);
+        assert_eq!(initial_offset(8, b"abc\ndef\n"), 4);
+    }
+
+    #[test]
+    fn first_poll_shows_only_recent_tail() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "winbattery-devlog-tailwindow-{}-{stamp}.log",
+            std::process::id()
+        ));
+        let mut contents = String::new();
+        for index in 0..20_000 {
+            contents.push_str(&format!("line-{index:05}\n"));
+        }
+        std::fs::write(&path, contents).expect("seed");
+        let mut tail = Tail::new("APP", path.clone());
+        let lines = tail.poll(false);
+        assert!(lines.len() < 20_000, "history replayed: {}", lines.len());
+        assert!(
+            !lines.iter().any(|line| line.contains("line-00000")),
+            "oldest line replayed"
+        );
+        assert!(lines.iter().any(|line| line.contains("line-19999")));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

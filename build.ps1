@@ -191,6 +191,16 @@ if ($code -ne 0 -and $attempt.Text -match 'failed to remove file|Access is denie
 if ($code -ne 0) {
     ($attempt.Text -split "`r?`n" | Select-Object -Last 12) | ForEach-Object { Write-Host $_ }
 }
+if ($Dev -and $code -eq 0) {
+    foreach ($name in $keep) {
+        $marker = if ($name -eq 'winbattery-service.exe') { 'service-dev.log' } else { 'app-dev.log' }
+        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $release $name)))
+        if (-not $text.Contains($marker)) {
+            Write-Host ('dev build check failed: {0} was built without dev-logs' -f $name)
+            $code = 1
+        }
+    }
+}
 
 if (-not $NoTidy) {
     Clear-StaleBinaries 'after'
@@ -208,7 +218,7 @@ $restartApp = ($changed['winbattery-app.exe'] -or ($appCopies.Count -gt 0)) -and
 $service = Get-Service WinBattery -ErrorAction SilentlyContinue
 $restartService = ($changed['winbattery-service.exe'] -or $staleService) -and ($service -and $service.Status -eq 'Running')
 
-if ($restartApp -or $restartService) {
+if ($code -eq 0 -and ($restartApp -or $restartService)) {
     if ($NoRestart) {
         Write-Host ('restart needed (app: {0}, service: {1}) but -NoRestart was passed' -f [bool]$restartApp, [bool]$restartService)
     } else {
@@ -229,7 +239,7 @@ if ($restartApp -or $restartService) {
     }
 }
 
-if ($Dev) {
+if ($Dev -and $code -eq 0) {
     $viewer = Join-Path $release 'winbattery-devlog.exe'
     if (Test-Path -LiteralPath $viewer) {
         Start-Process -FilePath $viewer | Out-Null

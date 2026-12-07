@@ -23,7 +23,7 @@ use winbattery_core::health::HealthTelemetry;
 use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, ProviderError};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
-use crate::wmi::{WmiConnection, WmiObject};
+use crate::wmi::{WmiConnection, WmiError, WmiObject};
 
 #[path = "temperature.rs"]
 mod temperature;
@@ -192,6 +192,14 @@ impl HealthReader {
     }
 }
 
+fn health_failure_level(error: &WmiError, deadline: Instant, discard_late: bool) -> Level {
+    if discard_late && matches!(error, WmiError::Limit) && Instant::now() >= deadline {
+        Level::Debug
+    } else {
+        Level::Warn
+    }
+}
+
 fn read_health_until(deadline: Instant) -> Option<HealthTelemetry> {
     let read_at_ms = now_ms();
     let wmi = match WmiConnection::connect(HP_NAMESPACE) {
@@ -210,9 +218,14 @@ fn read_health_until(deadline: Instant) -> Option<HealthTelemetry> {
     ) {
         Ok(rows) => rows,
         Err(error) => {
-            crate::log::warn(
+            crate::log::detailed(
+                health_failure_level(&error, deadline, false),
                 "sensor.health_design_query_failed",
                 format!("designed-capacity query failed: {error}"),
+                None,
+                None,
+                None,
+                serde_json::Value::Null,
             );
             return None;
         }
@@ -239,9 +252,14 @@ fn read_health_until(deadline: Instant) -> Option<HealthTelemetry> {
     ) {
         Ok(rows) => Some(rows),
         Err(error) => {
-            crate::log::warn(
+            crate::log::detailed(
+                health_failure_level(&error, deadline, true),
                 "sensor.health_full_query_failed",
                 format!("full-charge capacity query failed: {error}"),
+                None,
+                None,
+                None,
+                serde_json::Value::Null,
             );
             None
         }
@@ -257,9 +275,14 @@ fn read_health_until(deadline: Instant) -> Option<HealthTelemetry> {
     ) {
         Ok(rows) => Some(rows),
         Err(error) => {
-            crate::log::warn(
+            crate::log::detailed(
+                health_failure_level(&error, deadline, true),
                 "sensor.health_cycles_query_failed",
                 format!("cycle-count query failed: {error}"),
+                None,
+                None,
+                None,
+                serde_json::Value::Null,
             );
             None
         }
@@ -1105,6 +1128,29 @@ mod tests {
             value,
             capabilities: Some(0x8000_0000),
         }
+    }
+
+    #[test]
+    fn late_health_query_failures_are_debug_only_when_discarding() {
+        let past = Instant::now() - Duration::from_millis(1);
+        let future = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            health_failure_level(&WmiError::Limit, past, true),
+            Level::Debug
+        );
+        assert_eq!(
+            health_failure_level(&WmiError::Limit, past, false),
+            Level::Warn
+        );
+        assert_eq!(
+            health_failure_level(&WmiError::Limit, future, true),
+            Level::Warn
+        );
+        assert_eq!(
+            health_failure_level(&WmiError::Empty, past, true),
+            Level::Warn
+        );
+        eprintln!("devlog late health query Limit+discard=Debug other failures=Warn");
     }
 
     #[test]

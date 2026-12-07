@@ -123,6 +123,7 @@ pub struct Worker<P = Provider> {
     last_state: Option<ChargeState>,
     health: Option<HealthTelemetry>,
     health_attempt_at_ms: Option<u64>,
+    health_failure_logged: Option<String>,
     last_error: Option<String>,
     last_error_code: Option<Code>,
     events: Vec<ConflictEventRecord>,
@@ -239,6 +240,7 @@ impl<P: ChargeControl> Worker<P> {
             last_state: state,
             health: None,
             health_attempt_at_ms: None,
+            health_failure_logged: None,
             last_error,
             events: Vec::new(),
             settings,
@@ -312,25 +314,34 @@ impl<P: ChargeControl> Worker<P> {
             .read_health()
             .filter(|health| health.is_current(now_ms()));
         match &self.health {
-            Some(health) => crate::log::detailed(
-                Level::Info,
-                "sensor.health_read",
-                "battery health telemetry read",
-                None,
-                None,
-                Some("ok"),
-                serde_json::json!({
-                    "cycles": health.cycles,
-                    "designed_capacity_mwh": health.designed_capacity_mwh,
-                    "full_charge_capacity_mwh": health.full_charge_capacity_mwh,
-                    "read_at_ms": health.read_at_ms,
-                    "age_ms": now_ms().saturating_sub(health.read_at_ms),
-                }),
-            ),
-            None => crate::log::warn(
-                "sensor.health_read_failed",
-                "health read returned no current telemetry",
-            ),
+            Some(health) => {
+                self.health_failure_logged = None;
+                crate::log::detailed(
+                    Level::Info,
+                    "sensor.health_read",
+                    "battery health telemetry read",
+                    None,
+                    None,
+                    Some("ok"),
+                    serde_json::json!({
+                        "cycles": health.cycles,
+                        "designed_capacity_mwh": health.designed_capacity_mwh,
+                        "full_charge_capacity_mwh": health.full_charge_capacity_mwh,
+                        "read_at_ms": health.read_at_ms,
+                        "age_ms": now_ms().saturating_sub(health.read_at_ms),
+                    }),
+                );
+            }
+            None => {
+                if self.health_failure_logged.is_none() {
+                    crate::log::warn(
+                        "sensor.health_read_failed",
+                        "health read returned no current telemetry",
+                    );
+                    self.health_failure_logged =
+                        Some("health read returned no current telemetry".to_string());
+                }
+            }
         }
     }
 

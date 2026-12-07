@@ -122,6 +122,42 @@ fn server_is_the_service(pipe: &std::fs::File) -> Result<bool, String> {
 /// The service handles one request per pipe connection. The UI calls this from
 /// the GPUI background executor so the render thread never waits on the pipe.
 pub fn request(request: &Request) -> Result<Response, DiagnosticError> {
+    request_inner(request, false)
+}
+
+pub(crate) fn request_ping_probe() -> Result<Response, DiagnosticError> {
+    request_inner(&Request::Ping, true)
+}
+
+fn open_pipe() -> std::io::Result<std::fs::File> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path())
+    };
+    match open() {
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+            wait_for_pipe();
+            open()
+        }
+        result => result,
+    }
+}
+
+fn wait_for_pipe() {
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = pipe_path()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 2_000) };
+}
+
+fn request_inner(request: &Request, probe: bool) -> Result<Response, DiagnosticError> {
     let started = Instant::now();
     static OP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let op = format!(
@@ -134,12 +170,15 @@ pub fn request(request: &Request) -> Result<Response, DiagnosticError> {
     let base_fields = request_fields(request, name, mutation);
     let finish =
         |outcome: &str, code: Option<String>, message: String, extra: serde_json::Value| {
+            let level = if outcome == "ok" {
+                Level::Info
+            } else if probe {
+                Level::Debug
+            } else {
+                Level::Error
+            };
             crate::log::detailed_with_op(
-                if outcome == "ok" {
-                    Level::Info
-                } else {
-                    Level::Error
-                },
+                level,
                 "ipc.request",
                 message,
                 LogContext {
@@ -152,11 +191,7 @@ pub fn request(request: &Request) -> Result<Response, DiagnosticError> {
             );
         };
 
-    let mut pipe = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path())
-    {
+    let mut pipe = match open_pipe() {
         Ok(pipe) => pipe,
         Err(error) => {
             let diagnostic = DiagnosticError::new(

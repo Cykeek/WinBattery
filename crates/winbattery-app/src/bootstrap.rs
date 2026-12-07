@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use winbattery_core::devlog::Level;
 use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
-use winbattery_core::ipc::{Request, Response};
+use winbattery_core::ipc::Response;
 
 const SERVICE_NAME: &str = "WinBattery";
 const SERVICE_EXE: &str = "winbattery-service.exe";
@@ -315,7 +315,7 @@ pub fn service_started_at() -> Option<std::time::SystemTime> {
 fn pipe_answers(window: Duration) -> bool {
     let deadline = Instant::now() + window;
     loop {
-        if matches!(crate::client::request(&Request::Ping), Ok(Response::Pong)) {
+        if matches!(crate::client::request_ping_probe(), Ok(Response::Pong)) {
             return true;
         }
         if Instant::now() >= deadline {
