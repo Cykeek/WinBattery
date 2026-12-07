@@ -3,7 +3,7 @@
 //! Separate console process: closing it never stops the app or the service.
 //! It tails the app and service development logs and prints one readable
 //! line per JSON event. Opened automatically by dev-logs app builds and by
-//! `build.ps1 -DevLogs`; run it by hand any time to reopen the view.
+//! `build.ps1 -Dev`; run it by hand any time to reopen the view.
 
 use std::fs::File;
 use std::io::Read;
@@ -36,7 +36,7 @@ impl Tail {
         }
     }
 
-    fn poll(&mut self) -> Vec<String> {
+    fn poll(&mut self, color: bool) -> Vec<String> {
         let mut lines = Vec::new();
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
@@ -86,7 +86,7 @@ impl Tail {
                 let raw = String::from_utf8_lossy(&bytes[start..=index]);
                 let raw = raw.trim_end();
                 if !raw.is_empty() {
-                    lines.push(format_line(self.label, raw));
+                    lines.push(format_line(self.label, raw, color));
                 }
                 start = index + 1;
                 consumed = (index + 1) as u64;
@@ -107,7 +107,17 @@ fn field_text(value: &Value) -> String {
     }
 }
 
-fn format_line(label: &str, raw: &str) -> String {
+fn severity_color(level: &str) -> &'static str {
+    match level {
+        "ERROR" => "\x1b[91m",
+        "WARN" => "\x1b[33m",
+        "INFO" => "\x1b[36m",
+        "DEBUG" => "\x1b[90m",
+        _ => "",
+    }
+}
+
+fn format_line(label: &str, raw: &str, color: bool) -> String {
     let trimmed = raw.trim();
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
         return format!("[{label}] {trimmed}");
@@ -156,6 +166,9 @@ fn format_line(label: &str, raw: &str) -> String {
         line.push_str(" | ");
         line.push_str(&context.join(" "));
     }
+    if color && !severity_color(&level).is_empty() {
+        return format!("{}{line}\x1b[0m", severity_color(&level));
+    }
     line
 }
 
@@ -183,6 +196,23 @@ fn service_log_path() -> PathBuf {
     base.join("WinBattery").join("service-dev.log")
 }
 
+fn enable_virtual_terminal() -> bool {
+    use windows::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    unsafe {
+        let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE) else {
+            return false;
+        };
+        let mut mode = CONSOLE_MODE(0);
+        if GetConsoleMode(handle, &mut mode).is_err() {
+            return false;
+        }
+        SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok()
+    }
+}
+
 fn claim_viewer() -> Option<HANDLE> {
     match unsafe { CreateMutexW(None, true, w!("Local\\WinBattery.DevLog")) } {
         Ok(handle) => {
@@ -200,7 +230,7 @@ fn claim_viewer() -> Option<HANDLE> {
 fn main() {
     unsafe {
         use windows::Win32::System::Console::SetConsoleTitleW;
-        let _ = SetConsoleTitleW(w!("WinBattery Dev Log"));
+        let _ = SetConsoleTitleW(w!("logger"));
     }
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         println!("WinBattery development log viewer");
@@ -225,10 +255,11 @@ fn main() {
     }
     println!("Closing this window or pressing Ctrl+C exits only this viewer.");
     println!("---");
+    let color = enable_virtual_terminal();
     use std::io::Write;
     loop {
         for tail in &mut tails {
-            for line in tail.poll() {
+            for line in tail.poll(color) {
                 println!("{line}");
             }
         }
@@ -245,7 +276,7 @@ mod tests {
     #[test]
     fn format_line_renders_event_with_context_and_fields() {
         let raw = r#"{"ts":"2026-12-06T10:00:00Z","source":"service","level":"warn","event":"sensor.temperature_read_failed","message":"no system battery pack","pid":12,"dur_ms":4,"outcome":"error","code":"unsupported","fields":{"reason":"no_system_battery_pack","packs":0}}"#;
-        let line = format_line("SVC", raw);
+        let line = format_line("SVC", raw, false);
         assert!(line.starts_with("[SVC] 2026-12-06T10:00:00Z WARN"));
         assert!(line.contains("sensor.temperature_read_failed"));
         assert!(line.contains("no system battery pack"));
@@ -258,7 +289,33 @@ mod tests {
     #[test]
     fn format_line_falls_back_to_raw_text() {
         assert_eq!(
-            format_line("APP", "plain legacy line"),
+            format_line("APP", "plain legacy line", false),
+            "[APP] plain legacy line"
+        );
+    }
+
+    #[test]
+    fn format_line_colors_by_severity() {
+        let event = |level: &str| {
+            format!(r#"{{"ts":"2026-12-06T10:00:00Z","level":"{level}","event":"probe"}}"#)
+        };
+        assert_eq!(
+            format_line("APP", &event("error"), true),
+            "\x1b[91m[APP] 2026-12-06T10:00:00Z ERROR probe\x1b[0m"
+        );
+        assert!(format_line("APP", &event("warn"), true).starts_with("\x1b[33m"));
+        assert!(format_line("APP", &event("info"), true).starts_with("\x1b[36m"));
+        assert!(format_line("APP", &event("debug"), true).starts_with("\x1b[90m"));
+        assert_eq!(
+            format_line("APP", &event("info"), true),
+            format_line("APP", &event("info"), true)
+                .trim_end_matches("\x1b[0m")
+                .to_string()
+                + "\x1b[0m"
+        );
+        assert!(!format_line("APP", &event("error"), false).contains('\x1b'));
+        assert_eq!(
+            format_line("APP", "plain legacy line", true),
             "[APP] plain legacy line"
         );
     }
@@ -282,7 +339,7 @@ mod tests {
         ));
         std::fs::write(&path, "part").expect("seed partial");
         let mut tail = Tail::new("APP", path.clone());
-        assert!(tail.poll().is_empty(), "partial line held back");
+        assert!(tail.poll(false).is_empty(), "partial line held back");
         assert_eq!(tail.offset, 0);
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -290,7 +347,7 @@ mod tests {
             .expect("open");
         write!(file, "ial line\nsecond plain\n").expect("append");
         drop(file);
-        let lines = tail.poll();
+        let lines = tail.poll(false);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("partial line"));
         assert!(tail.offset > 0);

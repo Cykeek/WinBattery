@@ -95,12 +95,17 @@ Requirements:
 - Windows 10/11
 
 ```powershell
-.\build.ps1                                        # release build, sweeps stale artifacts,
-                                                   # restarts a running window or service
+.\build.ps1             # main build (target\release, no logger); restarts what is stale
+.\build.ps1 -Dev    # development build (target\debug, logger + log console)
 cargo test -p winbattery-core -p winbattery-service
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
+
+There are exactly two builds. The development build in `target\debug` carries
+the development logger and is the one to test changes in; the main build in
+`target\release` is the final artifact, made once the changes are confirmed. No
+other build folders are used, and `target\debug` is reused for every test round.
 
 The build embeds a VERSIONINFO resource so a Windows shell shows WinBattery, not
 the executable's file name.
@@ -164,11 +169,12 @@ The service log is at `C:\ProgramData\WinBattery\service.log`.
 
 ### Development logs
 
-While the project is in development, `.\build.ps1 -DevLogs` builds a
-`dev-logs` variant of both binaries and opens a console viewer
-(`winbattery-devlog.exe`). The app also opens that viewer on start in
+While the project is in development, `.\build.ps1 -Dev` builds a
+`dev-logs` variant of both binaries into `target\debug` and opens a console
+viewer (`winbattery-devlog.exe`). The app also opens that viewer on start in
 dev-logs builds. Closing the console exits only the viewer; the app and
-service keep running, and the viewer can be relaunched at any time.
+service keep running, and the viewer can be relaunched at any time. The main
+build (`target\release`) has no logger.
 
 Structured one-line JSON events (timestamp, source, level, event, operation,
 duration, outcome, diagnostic code, and allowlisted fields) are appended to:
@@ -183,11 +189,13 @@ health, drain and rate state), charging-flow changes, settings persistence,
 firmware mutation outcomes, notifications, and panics. Logging is queued on
 a bounded channel so it never blocks enforcement; queue overflows are
 reported as `log.dropped` events. Logs never contain credentials, tokens,
-usernames, or BIOS setting values. Normal builds without `-DevLogs` keep the
+usernames, or BIOS setting values. Normal builds without `-Dev` keep the
 original plain service log only.
 
 The viewer honors `WINBATTERY_APP_LOG` and `WINBATTERY_SERVICE_LOG` path
-overrides.
+overrides. It colors each line by severity when the console supports virtual
+terminal sequences: errors bright red, warnings yellow, info cyan, debug gray.
+The JSONL files themselves stay plain text.
 
 ## Current scope
 

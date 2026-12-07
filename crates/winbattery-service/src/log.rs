@@ -3,7 +3,7 @@
 //! Without the `dev-logs` feature this keeps the original behaviour: plain
 //! lines appended to `%ProgramData%\WinBattery\service.log`.
 //!
-//! With `dev-logs` (`build.ps1 -DevLogs`) every `line()` call and every
+//! With `dev-logs` (`build.ps1 -Dev`) every `line()` call and every
 //! structured event goes to `%ProgramData%\WinBattery\service-dev.log[.N]`
 //! as one JSON object per line, through a bounded channel drained by a
 //! single writer thread. Logging never blocks enforcement; a full queue

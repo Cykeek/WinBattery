@@ -1,22 +1,26 @@
-# Release build that tidies up after itself and keeps the running programs on
-# the fresh binaries. The two binaries stay; anything an earlier build left
-# beside them goes; a binary the window or the service still runs is renamed
-# aside so cargo can write the new one, and the programs are then restarted
-# from the fresh paths (one elevation prompt, only when something changed).
+# Two builds, two folders, never a third:
+#   target\debug\    the development build -- .\build.ps1 -Dev, logger on.
+#   target\release\  the main build -- .\build.ps1, no logger, final artifact.
+# The debug build is where every change is tested; the main build is made only
+# after the changes are confirmed. Each build tidies its own folder and keeps
+# the running programs on the fresh binaries: the two binaries stay, anything an
+# earlier build left beside them goes, and a binary the window or the service
+# still runs is renamed aside so cargo can write the new one. The programs are
+# then restarted from the fresh paths (one elevation prompt, only when changed).
 #
-#   .\build.ps1                 # build, tidy, restart what is stale
+#   .\build.ps1                 # main build, tidy, restart what is stale
 #   .\build.ps1 -NoRestart      # build and tidy, leave the running programs
 #   .\build.ps1 -NoTidy         # plain build, leave everything alone
-#   .\build.ps1 -DevLogs        # dev-logs build; opens the log viewer console
+#   .\build.ps1 -Dev        # debug build with the logger; opens its console
 #   .\build.ps1 -Swap ...       # the elevated half, called by this script
 
 [CmdletBinding()]
-param([switch]$NoTidy, [switch]$NoRestart, [switch]$DevLogs, [switch]$Swap, [switch]$SwapApp, [switch]$SwapService, [string]$Root)
+param([switch]$NoTidy, [switch]$NoRestart, [switch]$Dev, [switch]$Swap, [switch]$SwapApp, [switch]$SwapService, [string]$Root, [string]$Profile = 'release')
 
 $ErrorActionPreference = 'Stop'
 
 if ($Swap) {
-    $release = Join-Path $Root 'target\release'
+    $release = Join-Path $Root ('target\' + $Profile)
     if ($SwapApp) {
         Get-Process winbattery-app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 700
@@ -56,7 +60,10 @@ if ($Swap) {
 
 $root = $PSCommandPath | Split-Path -Parent
 Set-Location $root
-$release = Join-Path $root 'target\release'
+# The development build is the debug profile with the logger; the main build is
+# the release profile without it. Both live under the one target\ folder.
+$buildProfile = if ($Dev) { 'debug' } else { 'release' }
+$release = Join-Path $root ('target\' + $buildProfile)
 $keep = @('winbattery-app.exe', 'winbattery-service.exe')
 # Every image cargo must rewrite; the viewer is not restarted with the product,
 # but it still has to be moved aside when a running console holds it open.
@@ -85,12 +92,32 @@ function Test-Locked($path) {
     }
 }
 
+# The log viewer belongs to the development build only. Its old copies in the
+# main folder are left over from the days when both builds shared one folder.
+function Clear-DevOnlyViewer {
+    if ($Dev) { return }
+    $gone = @()
+    foreach ($name in @('winbattery-devlog.exe', 'winbattery-devlog.d', 'winbattery_devlog.pdb')) {
+        $path = Join-Path $release $name
+        if (-not (Test-Path $path)) { continue }
+        try {
+            Remove-Item $path -Force -ErrorAction Stop
+            $gone += $name
+        } catch {
+            Write-Host ('dev-only {0} is in use, kept' -f $name)
+        }
+    }
+    if ($gone.Count -gt 0) { Write-Host ('tidy: removed dev-only {0} from the main build' -f ($gone -join ', ')) }
+}
+
 function Clear-StaleBinaries($when) {
     if (-not (Test-Path $release)) { return }
     $gone = @()
     $busy = @()
-    Get-ChildItem $release -Filter 'bg-*.exe' -File -ErrorAction SilentlyContinue |
-        Where-Object { $keep -notcontains $_.Name } |
+    # bg-*.exe were the old names; *.stale-*.exe are the images renamed aside by
+    # an earlier swap. Both are dead once no process runs them.
+    @(Get-ChildItem $release -File -ErrorAction SilentlyContinue |
+        Where-Object { $keep -notcontains $_.Name -and ($_.Name -like 'bg-*.exe' -or $_.Name -like '*.stale-*.exe') }) |
         ForEach-Object {
             $file = $_
             try {
@@ -139,9 +166,11 @@ foreach ($name in $keep) { $before[$name] = Get-Hash (Join-Path $release $name) 
 function Invoke-Build {
     $stdout = Join-Path $env:TEMP 'bg-build.out'
     $stderr = Join-Path $env:TEMP 'bg-build.err'
-    $buildArgs = @('build', '--release')
-    if ($DevLogs) {
+    $buildArgs = @('build')
+    if ($Dev) {
         $buildArgs += @('-p', 'winbattery-app', '-p', 'winbattery-service', '--features', 'winbattery-app/dev-logs,winbattery-service/dev-logs')
+    } else {
+        $buildArgs += '--release'
     }
     $run = Start-Process cargo -ArgumentList $buildArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $text = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content $stderr -Raw -ErrorAction SilentlyContinue)
@@ -163,7 +192,10 @@ if ($code -ne 0) {
     ($attempt.Text -split "`r?`n" | Select-Object -Last 12) | ForEach-Object { Write-Host $_ }
 }
 
-if (-not $NoTidy) { Clear-StaleBinaries 'after' }
+if (-not $NoTidy) {
+    Clear-StaleBinaries 'after'
+    Clear-DevOnlyViewer
+}
 
 $changed = @{}
 foreach ($name in $keep) { $changed[$name] = (Get-Hash (Join-Path $release $name)) -ne $before[$name] }
@@ -184,7 +216,7 @@ if ($restartApp -or $restartService) {
         if ($restartApp) { $what += 'window' }
         if ($restartService) { $what += 'service' }
         Write-Host ('restarting the {0} from the fresh build (one elevation prompt)' -f ($what -join ' and '))
-        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Swap', '-Root', $root)
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Swap', '-Root', $root, '-Profile', $buildProfile)
         if ($restartApp) { $arguments += '-SwapApp' }
         if ($restartService) { $arguments += '-SwapService' }
         $helper = Start-Process powershell -Verb RunAs -ArgumentList $arguments -PassThru
@@ -197,7 +229,7 @@ if ($restartApp -or $restartService) {
     }
 }
 
-if ($DevLogs) {
+if ($Dev) {
     $viewer = Join-Path $release 'winbattery-devlog.exe'
     if (Test-Path -LiteralPath $viewer) {
         Start-Process -FilePath $viewer | Out-Null

@@ -1,6 +1,6 @@
 //! Development logging for the app.
 //!
-//! Compiled in only under the `dev-logs` feature (`build.ps1 -DevLogs`).
+//! Compiled in only under the `dev-logs` feature (`build.ps1 -Dev`).
 //! Events go to a bounded channel drained by one writer thread, so logging
 //! can never block the UI or a pipe request; a full queue drops events and
 //! the writer reports the drop count as its own line. Files rotate at 10 MiB
