@@ -41,8 +41,6 @@ impl Reading {
             discharging: self.discharging,
             charge_rate_mw: None,
             remaining_seconds: None,
-            battery_temperature_celsius: None,
-            battery_temperature_read_at_ms: None,
             remaining_mwh: Some(self.remaining),
             full_charge_mwh: Some(FULL_MWH as u32),
             windows_code: Some(self.windows),

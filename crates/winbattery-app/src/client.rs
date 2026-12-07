@@ -354,10 +354,6 @@ fn status_summary(status: &StatusSnapshot) -> serde_json::Value {
         "remaining_mwh": state.and_then(|state| state.remaining_mwh),
         "full_charge_mwh": state.and_then(|state| state.full_charge_mwh),
         "remaining_seconds": state.and_then(|state| state.remaining_seconds),
-        "temperature_celsius": state.and_then(|state| state.battery_temperature_celsius),
-        "temperature_age_ms": state
-            .and_then(|state| state.battery_temperature_read_at_ms)
-            .map(|at| now.saturating_sub(at)),
         "flow": format!("{:?}", status.charging.flow),
         "updated_at_ms": status.updated_at_ms,
         "reading_age_ms": now.saturating_sub(status.updated_at_ms),

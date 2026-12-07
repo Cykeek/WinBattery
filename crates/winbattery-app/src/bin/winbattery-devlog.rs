@@ -322,15 +322,15 @@ mod tests {
 
     #[test]
     fn format_line_renders_event_with_context_and_fields() {
-        let raw = r#"{"ts":"2026-12-06T10:00:00Z","source":"service","level":"warn","event":"sensor.temperature_read_failed","message":"no system battery pack","pid":12,"dur_ms":4,"outcome":"error","code":"unsupported","fields":{"reason":"no_system_battery_pack","packs":0}}"#;
+        let raw = r#"{"ts":"2026-12-06T10:00:00Z","source":"service","level":"warn","event":"sensor.health_read_failed","message":"battery health unavailable","pid":12,"dur_ms":4,"outcome":"error","code":"unsupported","fields":{"reason":"no_active_reading","readings":0}}"#;
         let line = format_line("SVC", raw, false);
         assert!(line.starts_with("[SVC] 2026-12-06T10:00:00Z WARN"));
-        assert!(line.contains("sensor.temperature_read_failed"));
-        assert!(line.contains("no system battery pack"));
+        assert!(line.contains("sensor.health_read_failed"));
+        assert!(line.contains("battery health unavailable"));
         assert!(line.contains("dur=4ms"));
         assert!(line.contains("code=unsupported"));
-        assert!(line.contains("reason=no_system_battery_pack"));
-        assert!(line.contains("packs=0"));
+        assert!(line.contains("reason=no_active_reading"));
+        assert!(line.contains("readings=0"));
     }
 
     #[test]

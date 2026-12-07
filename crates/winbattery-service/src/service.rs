@@ -776,8 +776,6 @@ impl<P: ChargeControl> Worker<P> {
                         "remaining_mwh": state.remaining_mwh,
                         "full_charge_mwh": state.full_charge_mwh,
                         "remaining_seconds": state.remaining_seconds,
-                        "temperature_celsius": state.battery_temperature_celsius,
-                        "temperature_age_ms": state.battery_temperature_read_at_ms.map(|at| state.read_at_ms.saturating_sub(at)),
                         "mode": state.mode.as_str(),
                     }),
                 );
@@ -1611,8 +1609,6 @@ mod health_tests {
                 discharging: false,
                 charge_rate_mw: None,
                 remaining_seconds: None,
-                battery_temperature_celsius: None,
-                battery_temperature_read_at_ms: None,
                 remaining_mwh: None,
                 full_charge_mwh: None,
                 windows_code: None,

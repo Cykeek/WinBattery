@@ -447,10 +447,7 @@ impl WinBattery {
             let now = winbattery_core::now_ms();
             let status = self.status.as_ref();
             let state = status.and_then(|status| status.state.as_ref());
-            let (drain_visible, temperature_visible) = status
-                .map(|status| system_stat_values(status, now))
-                .map(|(drain, temperature)| (drain.is_some(), temperature.is_some()))
-                .unwrap_or((false, false));
+            let drain_visible = status.is_some_and(|status| drain_value(status, now).is_some());
             crate::log::detailed(
                 if failure.is_some() {
                     Level::Warn
@@ -477,9 +474,7 @@ impl WinBattery {
                     "reading_current": status.map(|status| status.reading_is_current(now)),
                     "runtime_visible": status.map(|status| runtime_minutes(status, now).is_some()),
                     "drain_visible": drain_visible,
-                    "temperature_visible": temperature_visible,
                     "idle_drain_percent_per_hour": status.and_then(|status| status.idle_drain_percent_per_hour),
-                    "temperature_celsius": state.and_then(|state| state.battery_temperature_celsius),
                     "remaining_seconds": state.and_then(|state| state.remaining_seconds),
                     "error": self.error.as_ref().map(ToString::to_string),
                     "error_code": self.error.as_ref().map(|error| format!("{:?}", error.code)),
@@ -2215,30 +2210,19 @@ fn runtime_minutes(status: &StatusSnapshot, now: u64) -> Option<(u32, u32)> {
     Some((seconds / 3600, seconds % 3600 / 60))
 }
 
-fn system_stat_values(status: &StatusSnapshot, now: u64) -> (Option<f32>, Option<f32>) {
-    let Some(state) = status
+fn drain_value(status: &StatusSnapshot, now: u64) -> Option<f32> {
+    let state = status
         .state
         .as_ref()
-        .filter(|_| status.reading_is_current(now))
-    else {
-        return (None, None);
-    };
-    let drain = status.idle_drain_percent_per_hour.filter(|value| {
+        .filter(|_| status.reading_is_current(now))?;
+    status.idle_drain_percent_per_hour.filter(|value| {
         !state.ac_online
             && !state.charging
             && status.charging.flow == ChargeFlow::Discharging
             && status.charging.at_ms == status.updated_at_ms
             && state.percent_known
             && value.is_finite()
-    });
-    let temperature = state.battery_temperature_celsius.filter(|value| {
-        value.is_finite()
-            && (-40.0..=125.0).contains(value)
-            && state
-                .battery_temperature_read_at_ms
-                .is_some_and(|at| at > 0 && at <= now && now - at <= 10_000)
-    });
-    (drain, temperature)
+    })
 }
 
 fn runtime_caption(status: &StatusSnapshot, now: u64) -> &'static str {
@@ -2265,7 +2249,7 @@ fn drain_caption(status: &StatusSnapshot, now: u64) -> String {
         "idle drain · reading unavailable".into()
     } else if status.state.as_ref().is_some_and(|state| state.ac_online) {
         "idle drain · on battery only".into()
-    } else if system_stat_values(status, now).0.is_some() {
+    } else if drain_value(status, now).is_some() {
         format!("idle drain · {}m", status.drain_window_minutes)
     } else if status.charging.flow == ChargeFlow::Discharging
         && status
@@ -2366,8 +2350,8 @@ fn runtime_card(
 
 fn system_stats_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
     let now = winbattery_core::now_ms();
-    let (drain, temperature) = system_stat_values(status, now);
-    let mut values = div()
+    let drain = drain_value(status, now);
+    let values = div()
         .flex_1()
         .min_h_0()
         .flex()
@@ -2402,31 +2386,6 @@ fn system_stats_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
                         .whitespace_normal(),
                 ),
         );
-    if let Some(temperature) = temperature {
-        values = values.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(m.footer_gap()))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(m.lerp(2.0, 4.0)))
-                        .child(
-                            mono_text(format!("{temperature:.0}°"), m.stat_display(), p.text)
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(txt("C", m.type_lerp(9, 13), p.muted)),
-                )
-                .child(
-                    mono_text("Battery temperature", m.type_lerp(9, 10), p.muted)
-                        .whitespace_normal(),
-                ),
-        );
-    }
     home_card(p, m)
         .h_auto()
         .flex_1()
@@ -4210,34 +4169,22 @@ mod palette_tests {
         json["state"]["discharging"] = true.into();
         json["charging"]["flow"] = "discharging".into();
         json["state"]["remaining_seconds"] = 23_040.into();
-        json["state"]["battery_temperature_celsius"] = 35.2.into();
-        json["state"]["battery_temperature_read_at_ms"] = 1_000_000.into();
         json["idle_drain_percent_per_hour"] = (-16.8).into();
         let mut status: super::StatusSnapshot = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(super::runtime_minutes(&status, 1_000_000), Some((6, 24)));
-        assert_eq!(
-            super::system_stat_values(&status, 1_000_000),
-            (Some(-16.8), Some(35.2))
-        );
+        assert_eq!(super::drain_value(&status, 1_000_000), Some(-16.8));
         assert_eq!(super::runtime_minutes(&status, 1_020_000), None);
-        assert_eq!(super::system_stat_values(&status, 1_020_000), (None, None));
+        assert_eq!(super::drain_value(&status, 1_020_000), None);
         json["state"]["ac_online"] = true.into();
         status = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(
-            super::system_stat_values(&status, 1_000_000),
-            (None, Some(35.2))
-        );
+        assert_eq!(super::drain_value(&status, 1_000_000), None);
         json["state"]["ac_online"] = false.into();
         json["state"]["remaining_seconds"] = u32::MAX.into();
-        json["state"]["battery_temperature_celsius"] = 500.into();
         json["idle_drain_percent_per_hour"] = 12.into();
         status = serde_json::from_value(json).unwrap();
         assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(
-            super::system_stat_values(&status, 1_000_000),
-            (Some(12.0), None)
-        );
+        assert_eq!(super::drain_value(&status, 1_000_000), Some(12.0));
     }
 
     #[test]
@@ -4318,11 +4265,11 @@ mod palette_tests {
         state.discharging = true;
         for value in [-180.0, -16.8, 0.0, 12.0] {
             status.idle_drain_percent_per_hour = Some(value);
-            assert_eq!(super::system_stat_values(&status, 1_000_000).0, Some(value));
+            assert_eq!(super::drain_value(&status, 1_000_000), Some(value));
         }
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             status.idle_drain_percent_per_hour = Some(value);
-            assert_eq!(super::system_stat_values(&status, 1_000_000).0, None);
+            assert_eq!(super::drain_value(&status, 1_000_000), None);
         }
     }
 
@@ -4337,31 +4284,17 @@ mod palette_tests {
         status.charging.flow = super::ChargeFlow::Discharging;
         status.idle_drain_percent_per_hour = Some(-16.8);
         assert_eq!(super::runtime_minutes(&status, 1_000_000), Some((6, 24)));
-        assert_eq!(super::system_stat_values(&status, 1_000_000).0, Some(-16.8));
+        assert_eq!(super::drain_value(&status, 1_000_000), Some(-16.8));
         status.state.as_mut().unwrap().discharging = true;
         for flow in [super::ChargeFlow::Charging, super::ChargeFlow::Unknown] {
             status.charging.flow = flow;
             assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-            assert_eq!(super::system_stat_values(&status, 1_000_000).0, None);
+            assert_eq!(super::drain_value(&status, 1_000_000), None);
         }
         status.charging.flow = super::ChargeFlow::Discharging;
         status.charging.at_ms -= 1;
         assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(super::system_stat_values(&status, 1_000_000).0, None);
-    }
-
-    #[test]
-    fn temperature_expires_independently_of_fresh_battery_state() {
-        let mut json = serde_json::to_value(home_snapshot()).unwrap();
-        json["state"]["battery_temperature_celsius"] = 35.2.into();
-        for (stamp, expected) in [(990_000, Some(35.2)), (989_999, None), (1_000_001, None)] {
-            json["state"]["battery_temperature_read_at_ms"] = stamp.into();
-            let status = serde_json::from_value(json.clone()).unwrap();
-            assert_eq!(super::system_stat_values(&status, 1_000_000).1, expected);
-        }
-        json["state"]["battery_temperature_read_at_ms"] = serde_json::Value::Null;
-        let status = serde_json::from_value(json).unwrap();
-        assert_eq!(super::system_stat_values(&status, 1_000_000).1, None);
+        assert_eq!(super::drain_value(&status, 1_000_000), None);
     }
 
     #[test]

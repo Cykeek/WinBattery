@@ -25,9 +25,6 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 use crate::wmi::{WmiConnection, WmiError, WmiObject};
 
-#[path = "temperature.rs"]
-mod temperature;
-
 const HP_NAMESPACE: &str = r"root\wmi";
 const HP_BIOS_NAMESPACE: &str = r"root\HP\InstrumentedBIOS";
 const CIMV2_NAMESPACE: &str = r"root\cimv2";
@@ -302,7 +299,6 @@ pub struct HpProvider {
     int_instance_path: String,
     cached_inventory: Option<(BiosInventory, u64)>,
     health_reader: HealthReader,
-    temperature_reader: Option<temperature::TemperatureReader>,
 }
 
 impl HpProvider {
@@ -369,13 +365,6 @@ impl HpProvider {
             ));
         }
 
-        let temperature_reader = temperature::TemperatureReader::new();
-        if temperature_reader.is_none() {
-            crate::log::warn(
-                "sensor.temperature_reader_unavailable",
-                "battery temperature reader slot unavailable in this process",
-            );
-        }
         crate::log::info(
             "provider.detected",
             "HP charge-control provider matched a verified profile",
@@ -387,7 +376,6 @@ impl HpProvider {
             int_instance_path,
             cached_inventory: None,
             health_reader: HealthReader::spawn(read_health_until),
-            temperature_reader,
         })
     }
 
@@ -766,10 +754,6 @@ impl ChargeControl for HpProvider {
         let reply = self.call(COMMAND_READ, MODE_AUTO)?;
         let mode = Self::parse_mode(&reply)?;
         let bios = self.bios_runtime();
-        let temperature = self
-            .temperature_reader
-            .as_mut()
-            .and_then(temperature::TemperatureReader::poll);
 
         Ok(ChargeState {
             mode,
@@ -782,8 +766,6 @@ impl ChargeControl for HpProvider {
             remaining_mwh: power.remaining_mwh,
             full_charge_mwh: power.full_charge_mwh,
             remaining_seconds: power.remaining_seconds,
-            battery_temperature_celsius: temperature.map(|(value, _)| value),
-            battery_temperature_read_at_ms: temperature.map(|(_, read_at_ms)| read_at_ms),
             windows_code: power.windows_code,
             bios,
             read_at_ms: now_ms(),
@@ -959,26 +941,6 @@ fn remaining_seconds(status: &SYSTEM_POWER_STATUS) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn temperature_timestamp_survives_wire_roundtrip_and_old_states_default_unknown() {
-        let mut state = ChargeState::unknown(20_000);
-        state.battery_temperature_celsius = Some(25.0);
-        state.battery_temperature_read_at_ms = Some(10_999);
-        let mut json = serde_json::to_value(&state).unwrap();
-        let decoded: ChargeState = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(decoded.battery_temperature_read_at_ms, Some(10_999));
-        assert_eq!(decoded.read_at_ms, 20_000);
-        json.as_object_mut()
-            .unwrap()
-            .remove("battery_temperature_read_at_ms");
-        let old: ChargeState = serde_json::from_value(json).unwrap();
-        assert_eq!(old.battery_temperature_read_at_ms, None);
-        assert_eq!(old.battery_temperature_celsius, Some(25.0));
-        eprintln!(
-            "runtime-stats-20261206-temperature-age-r2 wire timestamp=10999 state=20000 legacy timestamp=None"
-        );
-    }
 
     #[test]
     fn runtime_estimate_requires_known_discharging_battery_and_finite_os_seconds() {

@@ -116,8 +116,6 @@ mod tests {
             discharging: false,
             charge_rate_mw: None,
             remaining_seconds: None,
-            battery_temperature_celsius: None,
-            battery_temperature_read_at_ms: None,
             remaining_mwh: None,
             full_charge_mwh: None,
             windows_code: None,

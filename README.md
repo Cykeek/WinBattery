@@ -184,8 +184,8 @@ duration, outcome, diagnostic code, and allowlisted fields) are appended to:
 
 Both files rotate at 10 MiB into five generations. Coverage includes app and
 service lifecycles, elevation and staging, pipe requests with raw OS errors
-and timings, sensor reads (power, temperature with named failure reasons,
-health, drain and rate state), charging-flow changes, settings persistence,
+and timings, sensor reads (power, health, drain and rate state), charging-flow
+changes, settings persistence,
 firmware mutation outcomes, notifications, and panics. Logging is queued on
 a bounded channel so it never blocks enforcement; queue overflows are
 reported as `log.dropped` events. Logs never contain credentials, tokens,

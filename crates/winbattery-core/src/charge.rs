@@ -47,10 +47,6 @@ pub struct ChargeState {
     pub charge_rate_mw: Option<i32>,
     #[serde(default)]
     pub remaining_seconds: Option<u32>,
-    #[serde(default)]
-    pub battery_temperature_celsius: Option<f32>,
-    #[serde(default)]
-    pub battery_temperature_read_at_ms: Option<u64>,
     /// Remaining capacity in the unit the battery class reports, and its full
     /// capacity when the class exposes one. The integer percent is too coarse
     /// to measure a slow charge; these are what the trend uses.
@@ -81,8 +77,6 @@ impl ChargeState {
             discharging: false,
             charge_rate_mw: None,
             remaining_seconds: None,
-            battery_temperature_celsius: None,
-            battery_temperature_read_at_ms: None,
             remaining_mwh: None,
             full_charge_mwh: None,
             windows_code: None,
@@ -97,10 +91,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_battery_has_no_temperature_or_sensor_timestamp() {
-        let state = ChargeState::unknown(20_000);
-        assert_eq!(state.battery_temperature_celsius, None);
-        assert_eq!(state.battery_temperature_read_at_ms, None);
-        assert_eq!(state.read_at_ms, 20_000);
+    fn charge_state_wire_shape_preserves_runtime_and_ignores_extra_fields() {
+        let mut state = ChargeState::unknown(20_000);
+        state.remaining_seconds = Some(3_600);
+        let expected = serde_json::json!({
+            "mode": "auto",
+            "percent": 0,
+            "percent_known": false,
+            "ac_online": false,
+            "charging": false,
+            "discharging": false,
+            "charge_rate_mw": null,
+            "remaining_seconds": 3_600,
+            "remaining_mwh": null,
+            "full_charge_mwh": null,
+            "windows_code": null,
+            "bios": null,
+            "read_at_ms": 20_000,
+        });
+        let mut legacy = expected.clone();
+        legacy["retired_metric"] = 25.0.into();
+        assert_eq!(
+            serde_json::from_value::<ChargeState>(legacy).unwrap(),
+            state
+        );
+        assert_eq!(serde_json::to_value(state).unwrap(), expected);
     }
 }

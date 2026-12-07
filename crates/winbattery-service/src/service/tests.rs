@@ -187,8 +187,6 @@ impl FakeProvider {
                 discharging: false,
                 charge_rate_mw: None,
                 remaining_seconds: None,
-                battery_temperature_celsius: None,
-                battery_temperature_read_at_ms: None,
                 remaining_mwh: None,
                 full_charge_mwh: None,
                 windows_code: None,
@@ -483,14 +481,12 @@ fn drain_window_rejections_preserve_settings_and_measurements() {
 }
 
 #[test]
-fn legacy_charge_state_defaults_optional_runtime_and_temperature_to_unknown() {
+fn legacy_charge_state_defaults_optional_runtime_to_unknown() {
     let mut value = serde_json::to_value(ChargeState::unknown(1_000)).unwrap();
     let object = value.as_object_mut().unwrap();
     object.remove("remaining_seconds");
-    object.remove("battery_temperature_celsius");
     let state: ChargeState = serde_json::from_value(value).unwrap();
     assert_eq!(state.remaining_seconds, None);
-    assert_eq!(state.battery_temperature_celsius, None);
 }
 
 #[test]
@@ -816,7 +812,6 @@ fn capacity_only_duplicate_tick_preserves_canonical_and_full_rate() {
 
     let mut telemetry = after.state.unwrap();
     telemetry.remaining_seconds = Some(1234);
-    telemetry.battery_temperature_celsius = Some(30.0);
     script_reads(&mut worker, [telemetry.clone()]);
     worker.tick(false).unwrap();
     assert_eq!(worker.status().state, Some(telemetry));
