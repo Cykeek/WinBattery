@@ -283,7 +283,6 @@ pub(crate) fn request_name(request: &Request) -> &'static str {
         Request::GetDiagnostics => "get_diagnostics",
         Request::SetBand { .. } => "set_band",
         Request::SetPolicy { .. } => "set_policy",
-        Request::SetDrainWindow { .. } => "set_drain_window",
         Request::ResolveConflict { .. } => "resolve_conflict",
         Request::RestoreAuto => "restore_auto",
         Request::ApplyOnce => "apply_once",
@@ -303,9 +302,6 @@ fn request_fields(request: &Request, name: &str, mutation: bool) -> serde_json::
         }
         Request::SetPolicy { policy } => {
             fields.insert("policy".into(), serde_json::json!(format!("{policy:?}")));
-        }
-        Request::SetDrainWindow { minutes } => {
-            fields.insert("minutes".into(), serde_json::json!(minutes));
         }
         Request::ResolveConflict { resolution } => {
             fields.insert(
@@ -358,9 +354,6 @@ fn status_summary(status: &StatusSnapshot) -> serde_json::Value {
         "updated_at_ms": status.updated_at_ms,
         "reading_age_ms": now.saturating_sub(status.updated_at_ms),
         "reading_current": status.reading_is_current(now),
-        "drain_window_minutes": status.drain_window_minutes,
-        "idle_drain_percent_per_hour": status.idle_drain_percent_per_hour,
-        "drain_collecting_since_ms": status.drain_collecting_since_ms,
         "rate_points": status.rate.points.len(),
         "effective": format!("{:?}", status.effective),
         "last_error_code": code_name(status.last_error_code),
@@ -415,7 +408,6 @@ pub(crate) fn is_mutation(request: &Request) -> bool {
     matches!(
         request,
         Request::SetBand { .. }
-            | Request::SetDrainWindow { .. }
             | Request::SetPolicy { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto

@@ -99,7 +99,6 @@ fn run_service() -> Result<()> {
             serde_json::json!({
                 "stop": settings.stop,
                 "policy": format!("{:?}", settings.policy),
-                "drain_window_minutes": settings.drain_window_minutes,
             }),
         );
         let runtime = tokio::runtime::Runtime::new()?;

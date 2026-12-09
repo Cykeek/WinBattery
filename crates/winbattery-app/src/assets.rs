@@ -37,6 +37,13 @@ impl AssetSource for Assets {
             "icons/health-vector.svg" => &include_bytes!("../assets/icons/health-vector.svg")[..],
             "icons/home-03.svg" => &include_bytes!("../assets/icons/home-03.svg")[..],
             "icons/settings-01.svg" => &include_bytes!("../assets/icons/settings-01.svg")[..],
+            "icons/window-minimize.svg" => {
+                &include_bytes!("../assets/icons/window-minimize.svg")[..]
+            }
+            "icons/window-maximize.svg" => {
+                &include_bytes!("../assets/icons/window-maximize.svg")[..]
+            }
+            "icons/window-close.svg" => &include_bytes!("../assets/icons/window-close.svg")[..],
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
@@ -53,6 +60,9 @@ impl AssetSource for Assets {
                 "health-vector.svg".into(),
                 "home-03.svg".into(),
                 "settings-01.svg".into(),
+                "window-minimize.svg".into(),
+                "window-maximize.svg".into(),
+                "window-close.svg".into(),
             ])
         } else {
             Ok(Vec::new())

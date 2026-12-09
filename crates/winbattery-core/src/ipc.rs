@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::appusage::AppUsage;
 use crate::bios::{BiosFeature, BiosInventory};
 use crate::charge::ChargeState;
 use crate::charging::ChargingReport;
@@ -11,7 +12,7 @@ use crate::policy::{BiosPolicy, EffectiveMode};
 use crate::rate::RateSeries;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\WinBattery";
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -24,9 +25,6 @@ pub enum Request {
     },
     SetPolicy {
         policy: BiosPolicy,
-    },
-    SetDrainWindow {
-        minutes: u8,
     },
     ResolveConflict {
         resolution: ConflictResolution,
@@ -92,15 +90,6 @@ pub struct StatusSnapshot {
     /// The measured rate over the last quarter of an hour, one point per step.
     #[serde(default)]
     pub rate: RateSeries,
-    #[serde(default = "crate::rate::default_drain_window_minutes")]
-    pub drain_window_minutes: u8,
-    #[serde(default)]
-    pub idle_drain_percent_per_hour: Option<f32>,
-    /// When the currently collecting drain window started. Present while the
-    /// service is sampling and the value above is still unknown, so the app can
-    /// show progress instead of an unexplained blank.
-    #[serde(default)]
-    pub drain_collecting_since_ms: Option<u64>,
     /// One row per local day ending today, oldest first. A row with zero
     /// samples is a day the service did not record, not a day at zero.
     #[serde(default)]
@@ -111,6 +100,10 @@ pub struct StatusSnapshot {
     /// Optional pack-health evidence with its own sampling time and freshness bound.
     #[serde(default)]
     pub health: Option<HealthTelemetry>,
+    /// Estimated top apps by battery usage: measured CPU time attributed
+    /// against measured discharge. Always an estimate, never measured energy.
+    #[serde(default)]
+    pub app_usage: AppUsage,
     pub updated_at_ms: u64,
 }
 

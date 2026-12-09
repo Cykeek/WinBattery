@@ -362,11 +362,7 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         last_error: None,
         last_error_code: None,
         events: vec![],
-        settings: Settings {
-            stop: 80,
-            policy,
-            ..Settings::default()
-        },
+        settings: Settings { stop: 80, policy },
         save_settings: save_ok,
         fail_open_attempted: false,
         restore_authorized: false,
@@ -384,7 +380,7 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         verify: None,
         rates: RateRing::new(),
         rate_last_at_ms,
-        drain: DrainRing::default(),
+        app_usage: AppUsageTracker::new(now_ms()),
         store: Store::disabled(),
     }
 }
@@ -419,112 +415,12 @@ fn failed(response: &Response) -> bool {
 }
 
 #[test]
-fn drain_window_commands_only_persist_settings_even_when_provider_reads_fail() {
-    let mut worker = worker(BiosPolicy::Always);
-    worker.provider.fail_read = true;
-    for minutes in [3, 5, 10, 15] {
-        let result = response(&mut worker, |reply| Command::SetDrainWindow {
-            minutes,
-            reply,
-        });
-        match result {
-            Response::Mutation(outcome) => {
-                assert!(outcome.completed);
-                assert_eq!(outcome.persistence, MutationStep::Succeeded);
-                assert_eq!(outcome.firmware, MutationStep::NotAttempted);
-                assert_eq!(outcome.read_back, MutationStep::NotAttempted);
-            }
-            other => panic!("expected settings-only outcome, got {other:?}"),
-        }
-        assert_eq!(worker.status().drain_window_minutes, minutes);
-        assert_eq!(worker.settings.drain_window_minutes, minutes);
-    }
-    assert!(worker.provider.writes.is_empty());
-    assert!(worker.provider.bios_writes.is_empty());
-    assert!(worker.last_error.is_none());
-    eprintln!(
-        "runtime-stats-20261205-r1 T1 setting success=3/5/10/15 persisted firmware/read_back=not_attempted provider unavailable tolerated"
-    );
-}
-
-#[test]
-fn drain_window_rejections_preserve_settings_and_measurements() {
-    let mut worker = worker(BiosPolicy::Always);
-    for minutes in [0, 4, 9, 255] {
-        assert!(matches!(
-            response(&mut worker, |reply| Command::SetDrainWindow {
-                minutes,
-                reply
-            }),
-            Response::Error {
-                code: Some(Code::InvalidRequest),
-                ..
-            }
-        ));
-        assert_eq!(worker.settings.drain_window_minutes, 10);
-    }
-    worker.save_settings = save_error;
-    let result = response(&mut worker, |reply| Command::SetDrainWindow {
-        minutes: 3,
-        reply,
-    });
-    assert!(matches!(result, Response::Mutation(outcome)
-        if !outcome.completed && outcome.code == Some(Code::SettingsSave)
-        && outcome.persistence == MutationStep::Failed
-        && outcome.firmware == MutationStep::NotAttempted));
-    assert_eq!(worker.status().drain_window_minutes, 10);
-    assert!(worker.provider.writes.is_empty());
-    assert!(worker.provider.bios_writes.is_empty());
-    eprintln!(
-        "runtime-stats-20261205-r1 T1 safe-invalid=0/4/9/255 rejected save-failure retained=10 firmware writes=0"
-    );
-}
-
-#[test]
 fn legacy_charge_state_defaults_optional_runtime_to_unknown() {
     let mut value = serde_json::to_value(ChargeState::unknown(1_000)).unwrap();
     let object = value.as_object_mut().unwrap();
     object.remove("remaining_seconds");
     let state: ChargeState = serde_json::from_value(value).unwrap();
     assert_eq!(state.remaining_seconds, None);
-}
-
-#[test]
-fn drain_samples_reset_after_failed_reads_and_leave_charging_chart_empty() {
-    let mut worker = worker(BiosPolicy::Always);
-    let now = now_ms();
-    for elapsed in (0..=600_000).step_by(5_000) {
-        let mut state = ChargeState::unknown(now - 600_000 + elapsed);
-        state.percent_known = true;
-        state.discharging = true;
-        state.percent = 90 - (elapsed / 60_000) as u8;
-        worker.set_state(state);
-        worker.observe(now);
-    }
-    let status = worker.status();
-    assert_eq!(status.idle_drain_percent_per_hour, Some(-60.0));
-    assert_eq!(status.drain_collecting_since_ms, Some(now - 600_000));
-    assert!(status.rate.points.is_empty());
-    let chart = worker.rates.series();
-    assert!(succeeded(&response(&mut worker, |reply| {
-        Command::SetDrainWindow { minutes: 15, reply }
-    })));
-    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
-    assert_eq!(worker.rates.series(), chart);
-    assert!(succeeded(&response(&mut worker, |reply| {
-        Command::SetDrainWindow { minutes: 10, reply }
-    })));
-    assert_eq!(worker.status().idle_drain_percent_per_hour, Some(-60.0));
-    worker.provider.fail_read = true;
-    assert!(worker.tick(false).is_err());
-    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
-    assert_eq!(worker.status().drain_collecting_since_ms, None);
-    worker.provider.fail_read = false;
-    worker.provider.state.ac_online = false;
-    worker.provider.state.discharging = true;
-    worker.tick(false).unwrap();
-    assert_eq!(worker.status().idle_drain_percent_per_hour, None);
-    assert!(worker.provider.writes.is_empty());
 }
 
 fn charging_rate_state(at_ms: u64, percent: u8) -> ChargeState {
@@ -1216,7 +1112,6 @@ fn optional_inventory_failure_does_not_disable_charge_control() {
         Settings {
             stop: 80,
             policy: BiosPolicy::Always,
-            ..Settings::default()
         },
         save_ok,
         Store::disabled(),
@@ -1493,7 +1388,6 @@ fn ready_worker_accepts_status_and_shuts_down() {
             Settings {
                 stop: 80,
                 policy: BiosPolicy::MonitorOnly,
-                ..Settings::default()
             },
             save_ok,
             Store::disabled(),

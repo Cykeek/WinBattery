@@ -100,6 +100,28 @@ fn active_health_reading(rows: &[HealthReading]) -> Option<&HealthReading> {
     (active.next().is_none() && !row.instance_name.trim().is_empty()).then_some(row)
 }
 
+fn absolute_battery_instance(rows: &[HealthReading]) -> Option<String> {
+    let row = active_health_reading(rows)?;
+    (row.capabilities? & 0x4000_0000 == 0).then(|| row.instance_name.clone())
+}
+
+fn battery_rate_mw(
+    charging: bool,
+    discharging: bool,
+    charge: Option<u32>,
+    discharge: Option<u32>,
+) -> Option<i32> {
+    // WMI carries SInt32 through get_u32 as raw bits. Checked conversion
+    // rejects negative/unknown sentinels instead of wrapping them into watts.
+    let rate = |raw: Option<u32>| i32::try_from(raw?).ok();
+    match (charging, discharging) {
+        (true, false) => rate(charge),
+        (false, true) => rate(discharge).map(|value| -value),
+        (false, false) if rate(charge) == Some(0) && rate(discharge) == Some(0) => Some(0),
+        _ => None,
+    }
+}
+
 fn health_from_readings(
     design: &[HealthReading],
     full: Option<&[HealthReading]>,
@@ -299,6 +321,7 @@ pub struct HpProvider {
     int_instance_path: String,
     cached_inventory: Option<(BiosInventory, u64)>,
     health_reader: HealthReader,
+    power_instance: Option<String>,
 }
 
 impl HpProvider {
@@ -365,6 +388,22 @@ impl HpProvider {
             ));
         }
 
+        let power_instance = wmi
+            .query("SELECT InstanceName, Active, Capabilities FROM BatteryStaticData")
+            .ok()
+            .and_then(|rows| {
+                let readings: Vec<_> = rows
+                    .iter()
+                    .map(|row| HealthReading::from_wmi(row, "DesignedCapacity"))
+                    .collect();
+                absolute_battery_instance(&readings)
+            });
+        if power_instance.is_none() {
+            crate::log::warn(
+                "sensor.battery_power_units_unknown",
+                "Unique absolute-unit battery metadata unavailable; watts remain unknown",
+            );
+        }
         crate::log::info(
             "provider.detected",
             "HP charge-control provider matched a verified profile",
@@ -376,6 +415,7 @@ impl HpProvider {
             int_instance_path,
             cached_inventory: None,
             health_reader: HealthReader::spawn(read_health_until),
+            power_instance,
         })
     }
 
@@ -496,7 +536,7 @@ impl HpProvider {
         let mut remaining_mwh = None;
 
         match self.wmi.query(
-            "SELECT PowerOnline, Charging, Discharging, ChargeRate, RemainingCapacity FROM BatteryStatus",
+            "SELECT InstanceName, Active, PowerOnline, Charging, Discharging, ChargeRate, DischargeRate, RemainingCapacity FROM BatteryStatus",
         ) {
             Ok(rows) => {
                 if let Some(row) = rows.first() {
@@ -510,7 +550,22 @@ impl HpProvider {
                     }
                     charging = row.get_bool("Charging").unwrap_or(false);
                     discharging = row.get_bool("Discharging").unwrap_or(false);
-                    charge_rate_mw = row.get_u32("ChargeRate").ok().map(|v| v as i32);
+                    if rows.len() == 1
+                        && row.get_bool("Active").ok() == Some(true)
+                        && self.power_instance.as_ref().is_some_and(|instance| {
+                            row.get_string("InstanceName")
+                                .is_ok_and(|name| name.eq_ignore_ascii_case(instance))
+                        })
+                        && let (Ok(charging), Ok(discharging)) =
+                            (row.get_bool("Charging"), row.get_bool("Discharging"))
+                    {
+                        charge_rate_mw = battery_rate_mw(
+                            charging,
+                            discharging,
+                            row.get_u32("ChargeRate").ok(),
+                            row.get_u32("DischargeRate").ok(),
+                        );
+                    }
                     remaining_mwh = row.get_u32("RemainingCapacity").ok();
                 } else {
                     crate::log::warn(
@@ -941,6 +996,51 @@ fn remaining_seconds(status: &SYSTEM_POWER_STATUS) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_watts_require_valid_units_identity_and_direction() {
+        let mut pack = HealthReading {
+            instance_name: "test-pack".into(),
+            active: Some(true),
+            value: None,
+            capabilities: Some(0x8000_0000),
+        };
+        assert_eq!(
+            absolute_battery_instance(&[pack.clone()]),
+            Some("test-pack".into())
+        );
+        pack.capabilities = Some(0x4000_0000);
+        assert_eq!(absolute_battery_instance(&[pack.clone()]), None);
+        pack.capabilities = None;
+        assert_eq!(absolute_battery_instance(&[pack.clone()]), None);
+        pack.capabilities = Some(0);
+        assert_eq!(
+            absolute_battery_instance(&[pack.clone(), pack.clone()]),
+            None
+        );
+        pack.active = Some(false);
+        assert_eq!(absolute_battery_instance(&[pack]), None);
+        assert_eq!(
+            battery_rate_mw(true, false, Some(25_600), Some(0)),
+            Some(25_600)
+        );
+        assert_eq!(
+            battery_rate_mw(false, true, Some(0), Some(18_200)),
+            Some(-18_200)
+        );
+        assert_eq!(battery_rate_mw(false, false, Some(0), Some(0)), Some(0));
+        assert_eq!(battery_rate_mw(true, false, Some(0), Some(0)), Some(0));
+        for invalid in [None, Some(u32::MAX), Some(0x8000_0000)] {
+            assert_eq!(battery_rate_mw(true, false, invalid, Some(0)), None);
+            assert_eq!(battery_rate_mw(false, true, Some(0), invalid), None);
+        }
+        assert_eq!(battery_rate_mw(true, true, Some(1000), Some(1000)), None);
+        assert_eq!(battery_rate_mw(false, false, None, None), None);
+        assert_eq!(battery_rate_mw(false, false, Some(1000), Some(0)), None);
+        eprintln!(
+            "final-home watts: measured charging/discharge/idle; invalid units/rates/identity unknown"
+        );
+    }
 
     #[test]
     fn runtime_estimate_requires_known_discharging_battery_and_finite_os_seconds() {

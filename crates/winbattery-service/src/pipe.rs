@@ -329,10 +329,6 @@ fn request_summary(request: &Request) -> (&'static str, serde_json::Value) {
             fields.insert("policy".into(), serde_json::json!(format!("{policy:?}")));
             "set_policy"
         }
-        Request::SetDrainWindow { minutes } => {
-            fields.insert("minutes".into(), serde_json::json!(minutes));
-            "set_drain_window"
-        }
         Request::ResolveConflict { resolution } => {
             fields.insert(
                 "resolution".into(),
@@ -372,7 +368,6 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
         Request::GetDiagnostics => Command::Diagnostics(reply),
         Request::SetBand { stop } => Command::SetBand { stop, reply },
         Request::SetPolicy { policy } => Command::SetPolicy { policy, reply },
-        Request::SetDrainWindow { minutes } => Command::SetDrainWindow { minutes, reply },
         Request::ResolveConflict { resolution } => Command::Resolve { resolution, reply },
         Request::RestoreAuto => Command::RestoreAuto { reply },
         Request::ApplyOnce => Command::ApplyOnce { reply },
@@ -556,25 +551,6 @@ mod tests {
         ));
         drop(probe);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn drain_window_dispatch_preserves_the_requested_minutes() {
-        let (commands, receiver) = mpsc::sync_channel(1);
-        let request = tokio::spawn(async move {
-            dispatch(Request::SetDrainWindow { minutes: 5 }, &commands).await
-        });
-        let command = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
-            .await
-            .unwrap();
-        match command {
-            Command::SetDrainWindow { minutes, reply } => {
-                assert_eq!(minutes, 5);
-                let _ = reply.send(Response::Ok);
-            }
-            _ => panic!("expected drain-window command"),
-        }
-        assert!(matches!(request.await.unwrap(), Response::Ok));
     }
 
     #[tokio::test]

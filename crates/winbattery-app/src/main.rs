@@ -7,6 +7,7 @@ compile_error!(
     "WinBattery targets Windows only: the window, tray and service protocol are Windows-native."
 );
 
+mod appicons;
 mod assets;
 mod bios_controls;
 mod bootstrap;
@@ -19,6 +20,7 @@ mod reply_order;
 mod single;
 mod tray;
 mod tray_icon;
+mod window_controls;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,9 +33,10 @@ use gpui::prelude::*;
 use gpui::{
     Application, Bounds, Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, Pixels,
     Render, ScrollHandle, SharedString, Stateful, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, img, px, rgba, size,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, img, px, rgba,
+    size,
 };
-use prefs::ExitBehavior;
+use prefs::{ExitBehavior, UiScale};
 use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
 use winbattery_core::conflict::{ConflictResolution, ConflictState, DegradedReason};
 use winbattery_core::devlog::Level;
@@ -162,7 +165,8 @@ struct WinBattery {
     /// implies, so the owner confirms it with the consequence in view.
     confirm_stop: Option<u8>,
     /// What the title-bar close button does; persisted in %LOCALAPPDATA%.
-    exit_behavior: ExitBehavior,
+    preferences: prefs::AppPrefs,
+    preferences_error: Option<String>,
     /// The window holds this while no control does: it is where Tab starts from,
     /// so the keyboard can reach the page without a preceding click.
     focus: FocusHandle,
@@ -214,7 +218,8 @@ impl WinBattery {
             confirm_stop: std::env::var("BG_CONFIRM_STOP")
                 .ok()
                 .and_then(|value| value.trim().parse().ok()),
-            exit_behavior: prefs::load_exit_behavior(),
+            preferences: prefs::load(),
+            preferences_error: None,
             focus: cx.focus_handle(),
             focus_seeded: false,
             rate_hover: None,
@@ -313,7 +318,16 @@ impl WinBattery {
                 }
             }
         });
-        tray::set_keep_running(app.exit_behavior == ExitBehavior::Tray);
+        tray::set_keep_running(app.preferences.exit_behavior == ExitBehavior::Tray);
+        if let Some(hwnd) = native_hwnd(window)
+            && let Err(error) = window_controls::install(hwnd, app.preferences.ui_scale)
+        {
+            app.preferences_error = Some(format!("Interface scale could not be applied: {error}"));
+            crate::log::warn(
+                "app.ui_scale_failed",
+                "window adapter could not be installed",
+            );
+        }
         // Capture-only seam: the segmented control cannot be clicked from a
         // script, so this runs its handler to prove the persist-and-apply path.
         if let Ok(value) = std::env::var("BG_SET_EXIT") {
@@ -334,7 +348,8 @@ impl WinBattery {
             None,
             None,
             serde_json::json!({
-                "exit_behavior": format!("{:?}", app.exit_behavior),
+                "exit_behavior": format!("{:?}", app.preferences.exit_behavior),
+                "ui_scale": app.preferences.ui_scale.percent(),
                 "private_capture": client::private_capture(),
             }),
         );
@@ -447,7 +462,6 @@ impl WinBattery {
             let now = winbattery_core::now_ms();
             let status = self.status.as_ref();
             let state = status.and_then(|status| status.state.as_ref());
-            let drain_visible = status.is_some_and(|status| drain_value(status, now).is_some());
             crate::log::detailed(
                 if failure.is_some() {
                     Level::Warn
@@ -472,9 +486,7 @@ impl WinBattery {
                     "charging_flag": state.map(|state| state.charging),
                     "flow": status.map(|status| format!("{:?}", status.charging.flow)),
                     "reading_current": status.map(|status| status.reading_is_current(now)),
-                    "runtime_visible": status.map(|status| runtime_minutes(status, now).is_some()),
-                    "drain_visible": drain_visible,
-                    "idle_drain_percent_per_hour": status.and_then(|status| status.idle_drain_percent_per_hour),
+                    "runtime_visible": status.map(|status| !status.app_usage.rows.is_empty()),
                     "remaining_seconds": state.and_then(|state| state.remaining_seconds),
                     "error": self.error.as_ref().map(ToString::to_string),
                     "error_code": self.error.as_ref().map(|error| format!("{:?}", error.code)),
@@ -808,8 +820,12 @@ impl WinBattery {
     }
 
     fn set_exit_behavior(&mut self, behavior: ExitBehavior, cx: &mut Context<Self>) {
-        self.exit_behavior = behavior;
-        let saved = prefs::save_exit_behavior(behavior);
+        self.preferences.exit_behavior = behavior;
+        let saved = prefs::save(&self.preferences);
+        self.preferences_error = (!saved).then(|| {
+            "App preferences could not be saved. This change applies only until the app closes."
+                .to_string()
+        });
         crate::log::detailed(
             if saved { Level::Info } else { Level::Warn },
             "app.exit_behavior",
@@ -820,6 +836,37 @@ impl WinBattery {
             serde_json::json!({"behavior": format!("{behavior:?}"), "saved": saved}),
         );
         tray::set_keep_running(behavior == ExitBehavior::Tray);
+        cx.notify();
+    }
+
+    fn set_ui_scale(&mut self, scale: UiScale, window: &Window, cx: &mut Context<Self>) {
+        let applied = native_hwnd(window)
+            .ok_or_else(|| "Window handle unavailable".to_string())
+            .and_then(|hwnd| {
+                window_controls::request_scale(hwnd, scale).map_err(|error| error.to_string())
+            });
+        if let Err(error) = applied {
+            self.preferences_error = Some(format!("Interface scale could not be applied: {error}"));
+            crate::log::warn("app.ui_scale_failed", "interface scale request failed");
+            cx.notify();
+            return;
+        }
+        self.preferences.ui_scale = scale;
+        let saved = prefs::save(&self.preferences);
+        self.preferences_error = (!saved).then(|| {
+            "App preferences could not be saved. This change applies only until the app closes."
+                .to_string()
+        });
+        self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        crate::log::detailed(
+            Level::Info,
+            "app.ui_scale",
+            "interface scale selected",
+            None,
+            None,
+            Some(if saved { "saved" } else { "not_saved" }),
+            serde_json::json!({"percent":scale.percent(),"saved":saved}),
+        );
         cx.notify();
     }
 
@@ -1068,6 +1115,51 @@ impl WinBattery {
             )
     }
 
+    /// The Figma titlebar (88:225): at the reference size 62 px high with
+    /// 12 px padding, both scaled by Metrics at smaller window sizes. The
+    /// spacer left of the controls is the drag area; each control is its own
+    /// painted hitbox, so a press on it is never read as a window drag and
+    /// the OS still reaches Snap, maximize and the window menu.
+    fn titlebar(&self, p: Palette, m: &Metrics) -> Div {
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(m.caption_height))
+            .flex()
+            .items_center()
+            .px(px(m.caption_pad))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(m.caption_gap))
+                    .child(caption_button(
+                        "icons/window-minimize.svg",
+                        WindowControlArea::Min,
+                        p,
+                        m,
+                    ))
+                    .child(caption_button(
+                        "icons/window-maximize.svg",
+                        WindowControlArea::Max,
+                        p,
+                        m,
+                    ))
+                    .child(caption_button(
+                        "icons/window-close.svg",
+                        WindowControlArea::Close,
+                        p,
+                        m,
+                    )),
+            )
+    }
+
     fn home(&self, m: &Metrics, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(status) = self
             .status
@@ -1086,13 +1178,15 @@ impl WinBattery {
         let has_notices = home_has_condition_alerts(status, self.confirm_stop.is_some());
         let mut metrics = Metrics::new(m.sidebar + m.content + m.gutter * 2.0, m.height);
         let mut content = div().flex().flex_col().gap(px(m.gap)).w_full();
-        if has_notices {
+        if m.stacked && has_notices {
+            content = content.child(self.home_notices(status, p, cx));
+        } else if has_notices {
             let tab = TAB_STOP.load(Ordering::Relaxed);
             let height = measured_height(self.home_notices(status, p, cx), m.content, window, cx);
             TAB_STOP.store(tab, Ordering::Relaxed);
             let budget = (m.height - m.gutter * 2.0 - 220.0 * 2.0 - m.gap * 2.0).max(0.0);
             let height = height.min(budget);
-            metrics = Metrics::new(
+            metrics = Metrics::grid(
                 m.sidebar + m.content + m.gutter * 2.0,
                 m.height - height - m.gap,
             );
@@ -1115,12 +1209,7 @@ impl WinBattery {
         }
         let m = &mut metrics;
         let footer_height = measured_height(
-            card_footer(
-                "Charging Rate",
-                "A detailed information on rate of charging based on activity",
-                p,
-                m,
-            ),
+            card_footer("Charging Speed", p, m),
             m.lower_card_width() - (m.card_pad() + 1.0) * 2.0,
             window,
             cx,
@@ -1132,8 +1221,18 @@ impl WinBattery {
         let stats = stats_card(status, self.busy, p, m, cx);
         let rate = charging_rate_card(status, self.rate_hover, p, m, cx);
         let graph = battery_graph_card(status, self.graph_hover, p, m, cx);
-        let runtime = runtime_card(status, self.busy, p, m, cx);
-        let system = system_stats_card(status, p, m);
+        let runtime = app_usage_card(status, p, m);
+        if m.stacked {
+            return content.children([stats, health, runtime, rate, graph].into_iter().map(
+                |card| {
+                    div()
+                        .w_full()
+                        .h(px(m.card_height))
+                        .flex_shrink_0()
+                        .child(card)
+                },
+            ));
+        }
         content
             .child(
                 div()
@@ -1160,14 +1259,10 @@ impl WinBattery {
                     .h(px(m.card_height))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w(px(m.app_usage_width()))
+                            .flex_shrink_0()
                             .h_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(m.gap))
-                            .child(runtime)
-                            .child(system),
+                            .child(runtime),
                     )
                     .child(div().flex_1().min_w_0().h_full().child(rate))
                     .child(div().flex_1().min_w_0().h_full().child(graph)),
@@ -1255,6 +1350,28 @@ impl WinBattery {
     fn settings(&self, m: &Metrics, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut cards: Vec<Div> = Vec::new();
 
+        cards.push(card(p).child(div().flex().flex_col().gap_3()
+            .child(txt("Interface scale", 14, p.text).font_weight(FontWeight::MEDIUM))
+            .child(txt("Independent of Windows scaling. 100% uses physical pixels.", 11, p.muted))
+            .child(div().flex().flex_wrap().gap_2().children(UiScale::ALL.into_iter().map(|scale| {
+                let selected = scale == self.preferences.ui_scale;
+                let choose = move |this: &mut WinBattery, window: &mut Window, cx: &mut Context<WinBattery>| this.set_ui_scale(scale, window, cx);
+                div().id(ElementId::Name(format!("scale-{}",scale.percent()).into()))
+                    .tab_index(next_tab()).px(px(12.0)).py(px(6.0)).rounded(px(6.0)).border_1()
+                    .border_color(rgba(if selected {p.accent} else {p.border}))
+                    .text_size(px(12.0)).font_weight(FontWeight::MEDIUM).cursor_pointer()
+                    .focus(move |style| style.border_color(rgba(p.text)))
+                    .active(|style| style.opacity(0.75))
+                    .when(selected, |this| this.bg(rgba(p.accent)).text_color(rgba(p.accent_text)))
+                    .when(!selected, |this| this.bg(rgba(p.surface)).text_color(rgba(p.text)).hover(move |style| style.bg(rgba(p.surface_hover))))
+                    .child(format!("{}%", scale.percent()))
+                    .on_click(cx.listener(move |this, _, window, cx| choose(this, window, cx)))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if activation_key(&event.keystroke.key) { choose(this,window,cx); }
+                    }))
+            })))
+            .when_some(self.preferences_error.clone(), |this,error| this.child(txt(error,11,p.danger)))));
+
         let service_state = match &self.startup {
             Startup::Starting => "Starting",
             Startup::Stopped(_) => "Not running",
@@ -1306,31 +1423,6 @@ impl WinBattery {
         );
 
         if let Some(status) = self.status.as_ref() {
-            let mut intervals = div().flex().items_center().gap_2();
-            for (minutes, label) in [(3, "3 min"), (5, "5 min"), (10, "10 min"), (15, "15 min")] {
-                intervals = intervals.child(
-                    secondary_button(label, p, cx, self.busy, move |this, cx| {
-                        this.send(Request::SetDrainWindow { minutes }, cx);
-                    })
-                    .when(status.drain_window_minutes == minutes, |button| {
-                        button.border_color(rgba(p.accent))
-                    }),
-                );
-            }
-            cards.push(card(p).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(txt("Idle drain interval", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(txt(
-                        "Average battery change while unplugged, not an idle-only measurement. A full interval of readings is required. This setting never writes firmware.",
-                        11,
-                        p.muted,
-                    ))
-                    .child(intervals)
-                    .child(status_row("Saved interval", format!("{} minutes", status.drain_window_minutes), p)),
-            ));
             cards.push(
                 card(p).child(
                     div()
@@ -1552,14 +1644,14 @@ impl WinBattery {
                             .child(exit_button(
                                 "Keep running in the tray",
                                 ExitBehavior::Tray,
-                                self.exit_behavior,
+                                self.preferences.exit_behavior,
                                 p,
                                 cx,
                             ))
                             .child(exit_button(
                                 "Exit WinBattery",
                                 ExitBehavior::Exit,
-                                self.exit_behavior,
+                                self.preferences.exit_behavior,
                                 p,
                                 cx,
                             )),
@@ -1604,10 +1696,17 @@ impl WinBattery {
 
 impl Render for WinBattery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        // Dev capture seam: the verification harness pins the appearance so a
+        // dark and a light render are both reproducible regardless of the OS
+        // setting. Unset in production, where the OS appearance decides.
+        let dark = match std::env::var("BG_APPEARANCE").as_deref() {
+            Ok("dark") => true,
+            Ok("light") => false,
+            _ => matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
         let p = palette(dark);
         let page = self.page;
 
@@ -1622,15 +1721,12 @@ impl Render for WinBattery {
             Some((w, h)) => (w / scale, h / scale),
             None => {
                 let viewport = window.viewport_size();
-                (
-                    f32::from(viewport.width) / scale,
-                    f32::from(viewport.height) / scale,
-                )
+                (f32::from(viewport.width), f32::from(viewport.height))
             }
         };
         let mut m = Metrics::new(root_w, root_h);
+        let home_overflow = page == Page::Home && m.stacked;
         if page == Page::Settings {
-            m.content = (root_w - m.sidebar - m.gutter * 2.0).max(320.0);
             m.columns = if m.content >= 900.0 { 2 } else { 1 };
         }
 
@@ -1693,52 +1789,59 @@ impl Render for WinBattery {
             .font_family("Stack Sans Headline")
             .child(self.sidebar(&m, home_palette(p), cx))
             .child(
-                div().flex_1().h_full().flex().flex_col().min_w_0().child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .relative()
-                        .child(
-                            div()
-                                .id("main-scroll")
-                                .w_full()
-                                .h_full()
-                                .when(page == Page::Settings, |this| {
-                                    this.track_scroll(&self.scroll).overflow_scroll()
-                                })
-                                // A scroll box lays its child out in a row by
-                                // default, which sizes the page to its content
-                                // instead of the window; the column makes the
-                                // cards fit the pane.
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .py(px(m.gutter))
-                                .child(
-                                    // The gutter lives on the content, not on the
-                                    // scroll box: padding on a scroll container is
-                                    // not subtracted from its child's width, and the
-                                    // cards would run off the right edge.
-                                    // The pane is measured from the window and
-                                    // given an exact width: a stretched child keeps
-                                    // its unpadded width here and would push the
-                                    // right gutter off the glass.
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(m.content))
-                                        .mx(px(m.gutter))
-                                        .child(match page {
-                                            Page::Home => {
-                                                self.home(&m, home_palette(p), window, cx)
-                                            }
-                                            Page::Settings => self.settings(&m, p, cx),
-                                        }),
-                                ),
-                        )
-                        .when(page == Page::Settings, |this| {
-                            this.children(scroll_thumb(&self.scroll, p))
-                        }),
-                ),
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(self.titlebar(home_palette(p), &m))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .relative()
+                            .child(
+                                div()
+                                    .id("main-scroll")
+                                    .w_full()
+                                    .h_full()
+                                    .when(page == Page::Settings || home_overflow, |this| {
+                                        this.track_scroll(&self.scroll).overflow_y_scroll()
+                                    })
+                                    // A scroll box lays its child out in a row by
+                                    // default, which sizes the page to its content
+                                    // instead of the window; the column makes the
+                                    // cards fit the pane.
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .py(px(m.gutter))
+                                    .child(
+                                        // The gutter lives on the content, not on the
+                                        // scroll box: padding on a scroll container is
+                                        // not subtracted from its child's width, and the
+                                        // cards would run off the right edge.
+                                        // The pane is measured from the window and
+                                        // given an exact width: a stretched child keeps
+                                        // its unpadded width here and would push the
+                                        // right gutter off the glass.
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(m.content))
+                                            .mx(px(m.gutter))
+                                            .child(match page {
+                                                Page::Home => {
+                                                    self.home(&m, home_palette(p), window, cx)
+                                                }
+                                                Page::Settings => self.settings(&m, p, cx),
+                                            }),
+                                    ),
+                            )
+                            .when(page == Page::Settings || home_overflow, |this| {
+                                this.children(scroll_thumb(&self.scroll, p))
+                            }),
+                    ),
             )
             .child(self.notification_overlay(
                 root_w,
@@ -1792,6 +1895,7 @@ fn activate(button: Stateful<Div>, cx: &mut Context<WinBattery>, action: Action)
 /// 66px icon rail. The composition keeps its four cards at both ends; nothing
 /// stacks, and the page never needs vertical scrolling to show them.
 struct Metrics {
+    stacked: bool,
     height: f32,
     sidebar: f32,
     rail: bool,
@@ -1805,12 +1909,32 @@ struct Metrics {
     graph_chart: f32,
     chart_plot_left: f32,
     axis_width: f32,
+    caption_height: f32,
+    caption_button: f32,
+    caption_glyph: f32,
+    caption_pad: f32,
+    caption_gap: f32,
+    caption_radius: f32,
 }
 
 impl Metrics {
     fn new(width: f32, height: f32) -> Self {
         let width = width.max(1.0);
         let height = height.max(1.0);
+        let stacked = width < 980.0 || height < 560.0;
+        if stacked {
+            let mut metrics = Self::new(980.0, 560.0);
+            metrics.stacked = true;
+            metrics.height = height;
+            metrics.content = (width - metrics.sidebar - metrics.gutter * 2.0).max(1.0);
+            metrics.health_width = metrics.content;
+            metrics.card_height = 267.0;
+            return metrics;
+        }
+        Self::grid(width, height)
+    }
+
+    fn grid(width: f32, height: f32) -> Self {
         let expanded_sidebar = 320.0;
         let rail = width - expanded_sidebar - 20.0 < 874.0;
         let sidebar = if rail { 86.0 } else { expanded_sidebar };
@@ -1819,19 +1943,33 @@ impl Metrics {
         let columns = if content >= 900.0 { 2 } else { 1 };
         let span = ((content - 874.0) / (1580.0 - 874.0)).clamp(0.0, 1.0);
         let gap = 6.0 + 6.0 * span;
-        let health_width = 177.35 + (384.0 - 177.35) * span;
-        let card_height = ((height - gutter * 2.0 - gap) / 2.0)
+        let health_width = 177.35 + (380.0 - 177.35) * span;
+        // The drawn caption scales with the same density as the cards: the
+        // Figma 62/38/18 geometry at the reference size, smaller at the
+        // compact class instead of one fixed size at every window size.
+        let density =
+            (((height - gutter * 2.0 - gap) / 2.0 - 220.0) / (394.4 - 220.0)).clamp(0.0, 1.0);
+        let caption_button = 30.0 + 8.0 * density;
+        let caption_glyph = 14.0 + 4.0 * density;
+        let caption_pad = 8.0 + 4.0 * density;
+        let caption_gap = 6.0 + 4.0 * density;
+        let caption_radius = 6.0 + 2.0 * density;
+        let titlebar = caption_button + caption_pad * 2.0;
+        // Two rows share the height left after the custom titlebar: the old
+        // budget assumed the OS caption sat outside the client, but the drawn
+        // one takes its scaled height of it and the content must not clip.
+        let card_height = ((height - titlebar - gutter * 2.0 - gap) / 2.0)
             .min(267.0 + (394.4 - 267.0) * span)
             .max(1.0);
         let card_pad = Self::lerp_for(card_height, 14.0, 20.0);
         let body_gap = Self::lerp_for(card_height, 8.0, 17.0);
-        let footer_gap = Self::lerp_for(card_height, 4.0, 7.0);
         let footer_title = Self::type_for(card_height, 14, 16);
         let footer_meta = Self::type_for(card_height, 10, 12);
-        let footer_h = footer_title as f32 * 1.2 + footer_gap + footer_meta as f32 * 1.2;
+        let footer_h = footer_title as f32 * 1.2;
         let chart_h = (card_height - (card_pad + 1.0) * 2.0 - body_gap - footer_h).max(1.0);
         let day_label_h = footer_meta as f32 * 1.2 + Self::lerp_for(card_height, 6.0, 10.4);
         Self {
+            stacked: false,
             height,
             sidebar,
             rail,
@@ -1845,6 +1983,12 @@ impl Metrics {
             graph_chart: (chart_h - day_label_h).max(1.0),
             chart_plot_left: Self::lerp_for(card_height, 26.0, 28.0),
             axis_width: Self::lerp_for(card_height, 22.0, 23.0),
+            caption_height: titlebar,
+            caption_button,
+            caption_glyph,
+            caption_pad,
+            caption_gap,
+            caption_radius,
         }
     }
 
@@ -1931,7 +2075,7 @@ impl Metrics {
     }
 
     fn bar_width(&self) -> f32 {
-        self.lerp(20.0, 35.0)
+        self.lerp(12.0, 22.0)
     }
 
     fn hover_pill_width(&self, label: &str) -> f32 {
@@ -1941,19 +2085,19 @@ impl Metrics {
     }
 
     fn lower_card_width(&self) -> f32 {
-        (self.content - self.gap * 2.0) / 3.0
+        if self.stacked {
+            self.content
+        } else {
+            (self.content - self.gap * 2.0) * (530.0 / 1556.0)
+        }
     }
 
-    fn stat_pad(&self) -> f32 {
-        self.lerp(10.0, 20.0)
-    }
-
-    fn stat_title(&self) -> u32 {
-        self.type_lerp(11, 16)
-    }
-
-    fn stat_display(&self) -> u32 {
-        self.type_lerp(22, 38)
+    fn app_usage_width(&self) -> f32 {
+        if self.stacked {
+            self.content
+        } else {
+            (self.content - self.gap * 2.0) * (496.0 / 1556.0)
+        }
     }
 }
 
@@ -2030,6 +2174,86 @@ fn icon(path: &'static str, size: f32) -> gpui::Img {
     img(path).w(px(size)).h(px(size)).flex_shrink_0()
 }
 
+/// One titlebar control: at the reference size a 38 px hitbox carrying the
+/// supplied 18 px glyph (scaled by Metrics below it). The whole box is a
+/// window control area, so the OS hit test still answers Min/Max/Close for
+/// Snap and the window menu.
+///
+/// The click itself is run by the app, not left to GPUI's native-button
+/// recording: the focusable root calls `prevent_default` on mouse-down, and
+/// GPUI 0.2.2 then treats the NC input as handled and never records which
+/// caption button was pressed — hit tests answered 8/9/20 while real clicks
+/// did nothing. `caption_command` posts the same native command instead.
+fn caption_button(
+    path: &'static str,
+    area: WindowControlArea,
+    p: Palette,
+    m: &Metrics,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(path.into()))
+        .flex_shrink_0()
+        .w(px(m.caption_button))
+        .h(px(m.caption_button))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(m.caption_radius))
+        .window_control_area(area)
+        // The glyph stays the supplied grey (Figma bakes it into the SVG); only
+        // the box answers hover and press.
+        .hover(move |s| s.bg(rgba(p.surface_hover)))
+        .active(move |s| s.bg(rgba(p.border)))
+        .on_click(move |_, window, _cx| caption_command(window, area))
+        .child(
+            gpui::svg()
+                .path(path)
+                .w(px(m.caption_glyph))
+                .h(px(m.caption_glyph))
+                .flex_shrink_0()
+                .text_color(rgba(0x929292FF)),
+        )
+}
+
+/// Run the native command a caption button stands for. Close posts the same
+/// WM_CLOSE the system menu sends, so the owner's close preference (hide to
+/// tray or exit) is applied once by the window's close hook.
+fn caption_command(window: &mut Window, area: WindowControlArea) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, PostMessageW, SC_MAXIMIZE, SC_RESTORE, WM_CLOSE, WM_SYSCOMMAND,
+    };
+    match area {
+        WindowControlArea::Drag => {}
+        WindowControlArea::Min => window.minimize_window(),
+        WindowControlArea::Max => {
+            if let Some(hwnd) = native_hwnd(window) {
+                let command = if unsafe { IsZoomed(hwnd) }.as_bool() {
+                    SC_RESTORE
+                } else {
+                    SC_MAXIMIZE
+                };
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(command as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        WindowControlArea::Close => {
+            if let Some(hwnd) = native_hwnd(window) {
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM::default(), LPARAM::default());
+                }
+            }
+        }
+    }
+}
+
 fn home_palette(mut p: Palette) -> Palette {
     if p.bg == 0x202020FF {
         p.bg = 0x1A1A1AFF;
@@ -2056,6 +2280,15 @@ fn home_card(p: Palette, m: &Metrics) -> Div {
 }
 
 fn home_pill(label: impl Into<SharedString>, color: u32, p: Palette, m: &Metrics) -> Div {
+    // `p.surface` is the neutral token: an outline pill on the card, muted text,
+    // no accent fill (the charge status must not read as "held" by colour).
+    let text = if color == p.accent {
+        p.accent_text
+    } else if color == p.surface {
+        p.muted
+    } else {
+        p.text
+    };
     div()
         .flex()
         .items_center()
@@ -2066,15 +2299,18 @@ fn home_pill(label: impl Into<SharedString>, color: u32, p: Palette, m: &Metrics
         .border_1()
         .border_color(rgba(p.border))
         .bg(rgba(color))
-        .child(mono_text(
-            label,
-            m.pill_text(),
-            if color == p.accent {
-                p.accent_text
-            } else {
-                p.text
-            },
-        ))
+        .child(mono_text(label, m.pill_text(), text))
+}
+
+fn home_badge(label: impl Into<SharedString>, p: Palette, m: &Metrics) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(m.lerp(6.0, 10.0)))
+        .py(px(m.lerp(3.0, 7.0)))
+        .rounded(px(m.lerp(6.0, 8.0)))
+        .border_1()
+        .border_color(rgba(p.border))
+        .child(mono_text(label, m.type_lerp(9, 10), p.muted))
 }
 
 fn asset_nav_item(
@@ -2195,207 +2431,181 @@ fn health_values(status: &StatusSnapshot, now: u64) -> (Option<u32>, Option<u32>
     )
 }
 
-fn runtime_minutes(status: &StatusSnapshot, now: u64) -> Option<(u32, u32)> {
-    let state = status.state.as_ref().filter(|state| {
-        status.reading_is_current(now)
-            && !state.ac_online
-            && !state.charging
-            && status.charging.flow == ChargeFlow::Discharging
-            && status.charging.at_ms == status.updated_at_ms
-            && state.percent_known
-    })?;
-    let seconds = state
-        .remaining_seconds
-        .filter(|seconds| *seconds != u32::MAX)?;
-    Some((seconds / 3600, seconds % 3600 / 60))
-}
-
-fn drain_value(status: &StatusSnapshot, now: u64) -> Option<f32> {
-    let state = status
-        .state
-        .as_ref()
-        .filter(|_| status.reading_is_current(now))?;
-    status.idle_drain_percent_per_hour.filter(|value| {
-        !state.ac_online
-            && !state.charging
-            && status.charging.flow == ChargeFlow::Discharging
-            && status.charging.at_ms == status.updated_at_ms
-            && state.percent_known
-            && value.is_finite()
-    })
-}
-
-fn runtime_caption(status: &StatusSnapshot, now: u64) -> &'static str {
-    if !status.reading_is_current(now) || status.charging.at_ms != status.updated_at_ms {
-        "Battery reading unavailable"
-    } else if status.state.as_ref().is_some_and(|state| state.ac_online) {
-        "Available on battery"
-    } else if runtime_minutes(status, now).is_some() {
-        "Estimated remaining use"
-    } else if status.charging.flow == ChargeFlow::Discharging
-        && status
-            .state
-            .as_ref()
-            .is_some_and(|state| !state.charging && state.percent_known)
+/// The basename without its ".exe" suffix, for the row's primary label. A
+/// pure display transform of the measured identity, never an invented name.
+fn app_display_name(name: &str) -> String {
+    if name
+        .get(name.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
     {
-        "Windows estimate unavailable"
+        name[..name.len() - 4].to_string()
     } else {
-        "Battery reading unavailable"
+        name.to_string()
     }
 }
 
-fn drain_caption(status: &StatusSnapshot, now: u64) -> String {
-    if !status.reading_is_current(now) || status.charging.at_ms != status.updated_at_ms {
-        "idle drain · reading unavailable".into()
-    } else if status.state.as_ref().is_some_and(|state| state.ac_online) {
-        "idle drain · on battery only".into()
-    } else if drain_value(status, now).is_some() {
-        format!("idle drain · {}m", status.drain_window_minutes)
-    } else if status.charging.flow == ChargeFlow::Discharging
-        && status
-            .state
-            .as_ref()
-            .is_some_and(|state| !state.charging && state.percent_known)
-    {
-        match drain_progress_minutes(status, now) {
-            Some(collected) => format!(
-                "idle drain · collecting {collected}m of {}m",
-                status.drain_window_minutes
-            ),
-            None => format!(
-                "idle drain · requires {}m on battery",
-                status.drain_window_minutes
-            ),
-        }
-    } else {
-        "idle drain · reading unavailable".into()
-    }
+/// A single letter for the app chip, used only when the shell cannot supply the
+/// executable's real icon. The row carries the exe basename, so the initial is
+/// a derived, honest stand-in rather than fabricated artwork.
+fn monogram(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
 }
 
-/// Whole minutes collected inside the current window, clamped to the window.
-fn drain_progress_minutes(status: &StatusSnapshot, now: u64) -> Option<u64> {
-    let since = status
-        .drain_collecting_since_ms
-        .filter(|since| *since > 0 && *since <= now)?;
-    let window = u64::from(status.drain_window_minutes) * 60_000;
-    let elapsed = (now - since).min(window);
-    Some(elapsed / 60_000)
-}
-
-fn runtime_card(
-    status: &StatusSnapshot,
-    busy: bool,
+/// The leading chip on an App Usage row: the app's own icon, extracted from its
+/// executable, when the shell can supply one — otherwise a monogram of its
+/// measured basename. Extraction is cached by path and never invents a bitmap.
+fn app_chip(
+    row: &winbattery_core::appusage::AppUsageRow,
+    size: f32,
     p: Palette,
     m: &Metrics,
-    cx: &mut Context<WinBattery>,
-) -> Div {
-    let now = winbattery_core::now_ms();
-    let value = runtime_minutes(status, now);
-    let mut number = div().flex().items_baseline().gap(px(m.footer_gap()));
-    match value {
-        Some((hours, minutes)) => {
-            number = number
-                .child(
-                    mono_text(hours.to_string(), m.stat_display(), p.text)
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(txt("hr", m.type_lerp(9, 13), p.muted))
-                .child(
-                    mono_text(minutes.to_string(), m.stat_display(), p.text)
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(txt("min", m.type_lerp(9, 13), p.muted));
-        }
-        None => {
-            number = number.child(mono_text("—", m.stat_display(), p.muted));
-        }
-    }
-    home_card(p, m)
-        .h_auto()
+) -> impl IntoElement {
+    let radius = m.lerp(4.0, 8.0);
+    let base = div()
         .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .p(px(m.stat_pad()))
-        .gap(px(m.footer_gap()))
-        .child(number)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(m.footer_gap()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(txt("Remaining Use", m.stat_title(), p.text)),
-                )
-                .child(
-                    secondary_button("Refresh", p, cx, busy, |this, cx| {
-                        if !this.busy {
-                            this.refresh(cx);
-                        }
-                    })
-                    .px(px(m.lerp(8.0, 15.0)))
-                    .py(px(m.lerp(4.0, 11.0)))
-                    .rounded(px(8.0))
-                    .font_family("Stack Sans Headline")
-                    .text_size(px(m.type_lerp(10, 13) as f32)),
-                ),
-        )
-        .child(
-            mono_text(runtime_caption(status, now), m.type_lerp(9, 12), p.muted)
-                .whitespace_normal(),
-        )
-}
-
-fn system_stats_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
-    let now = winbattery_core::now_ms();
-    let drain = drain_value(status, now);
-    let values = div()
-        .flex_1()
-        .min_h_0()
+        .w(px(size))
+        .h(px(size))
         .flex()
         .items_center()
-        .gap(px(m.footer_gap()))
+        .justify_center();
+    match appicons::icon_for(&row.exe_path) {
+        Some(icon) => base
+            .rounded(px(radius))
+            .overflow_hidden()
+            .child(img(icon).w(px(size)).h(px(size)))
+            .into_any_element(),
+        None => base
+            .rounded(px(radius))
+            .bg(rgba(p.bg))
+            .child(txt(monogram(&row.name), m.type_lerp(9, 11), p.muted))
+            .into_any_element(),
+    }
+}
+
+/// The right-hand value on a row: this app's share of measured activity, as a
+/// percentage. It is an estimate (CPU attribution), so the card always shows
+/// "Estimated" and never calls a row measured energy.
+fn app_usage_percent(row: &winbattery_core::appusage::AppUsageRow) -> String {
+    format!("{:.0}%", row.share * 100.0)
+}
+
+fn app_usage_caption(current: bool) -> &'static str {
+    if current {
+        "Collecting app activity"
+    } else {
+        "Battery reading unavailable"
+    }
+}
+
+fn app_usage_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
+    let now = winbattery_core::now_ms();
+    let usage = &status.app_usage;
+    let current = status.reading_is_current(now);
+    let row_gap = m.lerp(4.0, 0.0);
+    let bar = m.lerp(3.0, 12.0);
+    let chip = m.lerp(14.0, 24.0);
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .gap(px(row_gap));
+    if usage.rows.is_empty() {
+        body = body.items_center().justify_center().child(mono_text(
+            app_usage_caption(current),
+            m.meta_size(),
+            p.muted,
+        ));
+    } else {
+        for row in &usage.rows {
+            let frac = row.share.clamp(0.0, 1.0);
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .py(px(m.lerp(0.0, 7.0)))
+                    .gap(px(m.lerp(2.0, 5.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(m.lerp(6.0, 8.0)))
+                            .child(app_chip(row, chip, p, m))
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    txt(app_display_name(&row.name), m.type_lerp(10, 13), p.text)
+                                        .whitespace_nowrap(),
+                                ),
+                            )
+                            .child(div().flex_shrink_0().child(mono_text(
+                                row.name.clone(),
+                                m.type_lerp(9, 12),
+                                p.muted,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(m.lerp(6.0, 12.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(bar))
+                                    .rounded_full()
+                                    .bg(rgba(p.border))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgba(p.accent))
+                                            .w(gpui::relative(frac)),
+                                    ),
+                            )
+                            .child(div().flex_shrink_0().child(mono_text(
+                                app_usage_percent(row),
+                                m.type_lerp(9, 13),
+                                p.muted,
+                            ))),
+                    ),
+            );
+        }
+    }
+    let title = m.footer_title();
+    home_card(p, m)
+        .flex()
+        .flex_col()
+        .gap(px(m.body_gap()))
+        .child(body)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(m.footer_gap()))
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
-                        .gap(px(m.lerp(2.0, 4.0)))
+                        .items_center()
+                        .gap(px(m.lerp(6.0, 7.0)))
                         .child(
-                            mono_text(
-                                drain
-                                    .map(|value| format!("{value:+.1}"))
-                                    .unwrap_or_else(|| "—".into()),
-                                m.stat_display(),
-                                p.text,
-                            )
-                            .font_weight(FontWeight::SEMIBOLD),
+                            div().flex_shrink_0().child(
+                                txt("App Usage", title, p.text)
+                                    .line_height(px(title as f32 * 1.2))
+                                    .font_weight(FontWeight::MEDIUM),
+                            ),
                         )
-                        .child(txt("%/hr", m.type_lerp(9, 13), p.muted)),
-                )
-                .child(
-                    mono_text(drain_caption(status, now), m.type_lerp(9, 10), p.muted)
-                        .whitespace_normal(),
+                        .when(!usage.rows.is_empty(), |line| {
+                            line.child(home_badge("Estimated", p, m))
+                        }),
                 ),
-        );
-    home_card(p, m)
-        .h_auto()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .p(px(m.stat_pad()))
-        .gap(px(m.footer_gap()))
-        .child(values)
-        .child(txt("System Stats", m.stat_title(), p.text))
+        )
 }
 
 fn health_card(
@@ -2407,12 +2617,7 @@ fn health_card(
 ) -> Div {
     let (percent, cycles) = health_values(status, winbattery_core::now_ms());
     let footer_height = measured_height(
-        card_footer(
-            "Battery Health",
-            "A short glimpse of your current battery health",
-            p,
-            m,
-        ),
+        card_footer("Health", p, m),
         m.health_width - (m.card_pad() + 1.0) * 2.0,
         window,
         cx,
@@ -2495,12 +2700,7 @@ fn health_card(
                             ),
                     ),
             )
-            .child(card_footer(
-                "Battery Health",
-                "A short glimpse of your current battery health",
-                p,
-                m,
-            )),
+            .child(card_footer("Health", p, m)),
     )
 }
 
@@ -2525,7 +2725,6 @@ fn stats_card(
     let badge = home_status_label(status, winbattery_core::now_ms());
     let fill = fresh_percent.unwrap_or(0).min(100) as f32 / 100.0;
     let limit = status.band_stop.min(100) as f32 / 100.0;
-    let ac = status.state.as_ref().is_some_and(|state| state.ac_online);
     let bar_area = m.lerp(24.0, 50.0);
     let bar_h = m.lerp(12.0, 20.0);
     let bar_top = (bar_area - bar_h) / 2.0;
@@ -2552,16 +2751,10 @@ fn stats_card(
                                     .flex_1()
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(home_pill(
-                                badge,
-                                if badge == "Charged in Limit" || badge == "Charging" {
-                                    accent
-                                } else {
-                                    p.surface_hover
-                                },
-                                p,
-                                m,
-                            )),
+                            // Neutral outline, no accent fill: no status colour
+                            // may imply the charge stopped. The bar keeps its
+                            // fill; only the pill stays quiet.
+                            .child(home_badge(badge, p, m)),
                     )
                     .child(
                         div()
@@ -2605,7 +2798,7 @@ fn stats_card(
                             .justify_center()
                             .pt(px(m.lerp(2.0, 12.0)))
                             .child(mono_text(
-                                format!("{}% Limit", status.band_stop),
+                                battery_power_label(status, winbattery_core::now_ms()),
                                 m.meta_size(),
                                 p.muted,
                             )),
@@ -2613,47 +2806,19 @@ fn stats_card(
                     .child(
                         div()
                             .flex()
-                            .justify_center()
-                            .pt(px(m.lerp(2.0, 12.0)))
-                            .child(mono_text(
-                                format!(
-                                    "{} . 0W",
-                                    if !current {
-                                        "Unknown power"
-                                    } else if ac {
-                                        "on AC"
-                                    } else {
-                                        "on battery"
-                                    }
-                                ),
-                                m.meta_size(),
-                                p.muted,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
+                            .when(m.stacked, |this| this.flex_wrap().gap_2())
                             .items_center()
                             .pt(px(m.lerp(4.0, 12.0)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(m.lerp(4.0, 7.0)))
-                                    .child(
-                                        txt("Stop at", m.label_size(), p.text)
-                                            .font_weight(FontWeight::MEDIUM),
-                                    )
-                                    .child(mono_text(
-                                        "Setup your charging limit",
-                                        m.meta_size(),
-                                        p.muted,
-                                    )),
+                                div().flex_1().child(
+                                    txt("Charge Limit", m.label_size(), p.text)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap(px(2.0))
                                     .p(px(m.lerp(3.0, 5.0)))
                                     .rounded_full()
@@ -2675,12 +2840,7 @@ fn stats_card(
                             ),
                     ),
             )
-            .child(card_footer(
-                "Battery",
-                "Your battery detailed information",
-                p,
-                m,
-            )),
+            .child(card_footer("Battery", p, m)),
     )
 }
 
@@ -2765,7 +2925,7 @@ fn home_status_label(status: &StatusSnapshot, now: u64) -> &'static str {
         status.charging.flow,
         status.charging.contradicted,
     );
-    if matches!(label, "Charged in Limit" | "Held above limit")
+    if matches!(label, "Charged" | "Charged over limit")
         && !status
             .state
             .as_ref()
@@ -2794,8 +2954,8 @@ fn home_charge_label(
         return "Monitoring";
     }
     match flow {
-        ChargeFlow::Held if percent <= stop => "Charged in Limit",
-        ChargeFlow::Held => "Held above limit",
+        ChargeFlow::Held if percent <= stop => "Charged",
+        ChargeFlow::Held => "Charged over limit",
         ChargeFlow::Charging => "Charging",
         ChargeFlow::Discharging => "On battery",
         ChargeFlow::Idle => "Not charging",
@@ -2803,19 +2963,34 @@ fn home_charge_label(
     }
 }
 
-fn card_footer(title: &'static str, description: &'static str, p: Palette, m: &Metrics) -> Div {
+fn battery_power_label(status: &StatusSnapshot, now: u64) -> String {
+    let Some(state) = status
+        .state
+        .as_ref()
+        .filter(|_| status.reading_is_current(now))
+    else {
+        return "Unknown power . — W".into();
+    };
+    let source = if state.ac_online {
+        "on AC"
+    } else {
+        "on battery"
+    };
+    let watts = match state.charge_rate_mw.filter(|value| *value != i32::MIN) {
+        Some(0) => "0 W".into(),
+        Some(value) => format!("{:.1} W", f64::from(value) / 1000.0),
+        None => "— W".into(),
+    };
+    format!("{source} . {watts}")
+}
+
+fn card_footer(title: &'static str, p: Palette, m: &Metrics) -> Div {
     let title_size = m.footer_title();
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .gap(px(m.footer_gap()))
-        .child(
-            txt(title, title_size, p.text)
-                .line_height(px(title_size as f32 * 1.2))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(mono_text(description, m.footer_meta(), p.muted).whitespace_normal())
+    div().flex().flex_col().flex_shrink_0().child(
+        txt(title, title_size, p.text)
+            .line_height(px(title_size as f32 * 1.2))
+            .font_weight(FontWeight::MEDIUM),
+    )
 }
 
 fn chart_grid(height: f32, labels: &[&str], lines: &[f32], p: Palette, m: &Metrics) -> Div {
@@ -3109,12 +3284,7 @@ fn charging_rate_card(
             .flex_col()
             .gap(px(m.body_gap()))
             .child(div().flex_1().min_h_0().child(chart))
-            .child(card_footer(
-                "Charging Rate",
-                "A detailed information on rate of charging based on activity",
-                p,
-                m,
-            )),
+            .child(card_footer("Charging Speed", p, m)),
     )
 }
 
@@ -3347,12 +3517,7 @@ fn battery_graph_card(
                         )
                     }),
             )
-            .child(card_footer(
-                "Battery Graph",
-                "A detailed information on rate of charging based on activity",
-                p,
-                m,
-            )),
+            .child(card_footer("Routine", p, m)),
     )
 }
 
@@ -3565,7 +3730,6 @@ fn mutation_confirmed(outcome: &MutationOutcome, request: &Request) -> bool {
     match request {
         Request::SetBand { .. }
         | Request::SetPolicy { .. }
-        | Request::SetDrainWindow { .. }
         | Request::ResolveConflict {
             resolution: ConflictResolution::UseBios,
         } => outcome.persistence == MutationStep::Succeeded,
@@ -4111,7 +4275,11 @@ fn main() {
                     window_min_size: Some(size(px(980.0), px(560.0))),
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("WinBattery".into()),
-                        appears_transparent: false,
+                        // The system caption is hidden so the app draws its own
+                        // (Figma 88:225); the shell control areas are painted
+                        // hitboxes, so drag, minimize, maximize and close still
+                        // answer their native hit test codes.
+                        appears_transparent: true,
                         traffic_light_position: None,
                     }),
                     window_background: WindowBackgroundAppearance::Opaque,
@@ -4163,138 +4331,126 @@ fn main() {
 #[cfg(test)]
 mod palette_tests {
     #[test]
-    fn runtime_stats_reject_stale_ac_unknown_and_invalid_measurements() {
-        let mut json = serde_json::to_value(home_snapshot()).unwrap();
-        json["state"]["ac_online"] = false.into();
-        json["state"]["discharging"] = true.into();
-        json["charging"]["flow"] = "discharging".into();
-        json["state"]["remaining_seconds"] = 23_040.into();
-        json["idle_drain_percent_per_hour"] = (-16.8).into();
-        let mut status: super::StatusSnapshot = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(super::runtime_minutes(&status, 1_000_000), Some((6, 24)));
-        assert_eq!(super::drain_value(&status, 1_000_000), Some(-16.8));
-        assert_eq!(super::runtime_minutes(&status, 1_020_000), None);
-        assert_eq!(super::drain_value(&status, 1_020_000), None);
-        json["state"]["ac_online"] = true.into();
-        status = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(super::drain_value(&status, 1_000_000), None);
-        json["state"]["ac_online"] = false.into();
-        json["state"]["remaining_seconds"] = u32::MAX.into();
-        json["idle_drain_percent_per_hour"] = 12.into();
-        status = serde_json::from_value(json).unwrap();
-        assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(super::drain_value(&status, 1_000_000), Some(12.0));
-    }
-
-    #[test]
-    fn missing_runtime_and_drain_explain_their_measurement_requirements() {
-        let mut status = home_snapshot();
-        assert_eq!(
-            super::runtime_caption(&status, 1_000_000),
-            "Available on battery"
-        );
-        assert_eq!(
-            super::drain_caption(&status, 1_000_000),
-            "idle drain · on battery only"
-        );
-        status.state.as_mut().unwrap().ac_online = false;
-        status.state.as_mut().unwrap().charging = false;
-        status.charging.flow = super::ChargeFlow::Discharging;
-        assert_eq!(
-            super::runtime_caption(&status, 1_000_000),
-            "Windows estimate unavailable"
-        );
-        assert_eq!(
-            super::drain_caption(&status, 1_000_000),
-            "idle drain · requires 10m on battery"
-        );
-        status.state.as_mut().unwrap().remaining_seconds = Some(3_600);
-        status.idle_drain_percent_per_hour = Some(-12.0);
-        assert_eq!(
-            super::runtime_caption(&status, 1_000_000),
-            "Estimated remaining use"
-        );
-        assert_eq!(super::drain_caption(&status, 1_000_000), "idle drain · 10m");
-        status.idle_drain_percent_per_hour = None;
-        status.drain_collecting_since_ms = Some(1_000_000 - 4 * 60_000);
-        assert_eq!(
-            super::drain_caption(&status, 1_000_000),
-            "idle drain · collecting 4m of 10m"
-        );
-        assert_eq!(super::drain_progress_minutes(&status, 1_000_000), Some(4));
-        // A clock that moved behind the window start never fabricates progress.
-        assert_eq!(super::drain_progress_minutes(&status, 700_000), None);
-        status.drain_collecting_since_ms = None;
-        assert_eq!(super::drain_progress_minutes(&status, 1_000_000), None);
-        status.idle_drain_percent_per_hour = Some(-12.0);
-        assert_eq!(
-            super::runtime_caption(&status, 1_015_001),
-            "Battery reading unavailable"
-        );
-        assert_eq!(
-            super::drain_caption(&status, 1_015_001),
-            "idle drain · reading unavailable"
-        );
-        status.charging.at_ms -= 1;
-        assert_eq!(
-            super::runtime_caption(&status, 1_000_000),
-            "Battery reading unavailable"
-        );
-        assert_eq!(
-            super::drain_caption(&status, 1_000_000),
-            "idle drain · reading unavailable"
-        );
-    }
-
-    #[test]
-    fn lower_home_row_reserves_three_equal_columns() {
-        for width in [980.0, 1366.0, 1920.0] {
-            let m = super::Metrics::new(width, 560.0);
-            assert!((m.lower_card_width() * 3.0 + m.gap * 2.0 - m.content).abs() < 0.001);
+    fn app_display_names_preserve_unicode_and_case_insensitive_suffixes() {
+        for (name, expected) in [
+            ("测试🙂", "测试🙂"),
+            ("测试🙂x", "测试🙂x"),
+            ("测试.EXE", "测试"),
+            ("🙂.exe", "🙂"),
+            ("app.ExE", "app"),
+            (".exe", ""),
+            ("é", "é"),
+            ("", ""),
+        ] {
+            assert_eq!(super::app_display_name(name), expected);
         }
     }
 
     #[test]
-    fn drain_display_preserves_signed_measured_changes() {
+    fn inline_notice_budget_never_changes_the_home_layout_mode() {
+        let m = super::Metrics::grid(980.0, 500.0);
+        assert!(!m.stacked);
+        assert!(m.health_width < m.content);
+        assert!(m.card_height * 2.0 + m.caption_height + m.gutter * 2.0 + m.gap <= 500.01);
+    }
+
+    #[test]
+    fn high_zoom_cards_fit_the_available_column_without_horizontal_scroll() {
+        for scale in [1.25, 1.5, 1.75, 2.0] {
+            let width = 980.0 / scale;
+            let m = super::Metrics::new(width, 560.0 / scale);
+            assert!((m.content + m.sidebar + m.gutter * 2.0 - width).abs() < 0.01);
+            assert_eq!(m.health_width, m.content);
+            assert_eq!(m.app_usage_width(), m.content);
+            assert_eq!(m.lower_card_width(), m.content);
+            assert!(m.card_height >= 267.0);
+            assert!(m.display_size() >= super::Metrics::new(980.0, 560.0).display_size());
+        }
+    }
+
+    #[test]
+    fn app_usage_rows_show_share_and_a_derived_identity() {
+        use winbattery_core::appusage::attribute;
+        let usage = attribute(
+            vec![("chrome.exe".into(), 700), ("game.exe".into(), 300)],
+            &std::collections::HashMap::new(),
+            2000.0,
+            3_600_000,
+        );
+        let row = &usage.rows[0];
+        assert_eq!(row.name, "chrome.exe");
+        // The primary label is the exe basename; the chip falls back to its
+        // initial only when the shell cannot supply the app's real icon. Both
+        // are derived from the measured identity, never an invented name.
+        assert_eq!(super::app_display_name(&row.name), "chrome");
+        assert_eq!(super::monogram(&row.name), "C");
+        // The right-hand value is the attribution share as a percentage.
+        assert_eq!(super::app_usage_percent(row), "70%");
+        assert_eq!(super::app_usage_percent(&usage.rows[1]), "30%");
+        // A name without an .exe suffix is passed through untouched.
+        assert_eq!(super::app_display_name("svchost"), "svchost");
+        assert_eq!(super::monogram("svchost"), "S");
+    }
+
+    #[test]
+    fn app_usage_caption_states_are_honest() {
+        assert_eq!(super::app_usage_caption(true), "Collecting app activity");
+        assert_eq!(
+            super::app_usage_caption(false),
+            "Battery reading unavailable"
+        );
+    }
+
+    #[test]
+    fn lower_home_row_follows_final_design_proportions() {
+        for width in [980.0, 1366.0, 1920.0] {
+            let m = super::Metrics::new(width, 560.0);
+            assert!(
+                (m.app_usage_width() + m.lower_card_width() * 2.0 + m.gap * 2.0 - m.content).abs()
+                    < 0.001
+            );
+            assert!((m.app_usage_width() / m.lower_card_width() - 496.0 / 530.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn battery_power_label_uses_measured_watts_not_a_placeholder() {
         let mut status = home_snapshot();
-        status.charging.flow = super::ChargeFlow::Discharging;
+        let now = status.updated_at_ms;
+        let state = status.state.as_mut().unwrap();
+        state.charge_rate_mw = Some(25_600);
+        state.charging = true;
+        state.discharging = false;
+        assert_eq!(super::battery_power_label(&status, now), "on AC . 25.6 W");
+        status.state.as_mut().unwrap().charge_rate_mw = Some(0);
+        assert_eq!(super::battery_power_label(&status, now), "on AC . 0 W");
+        status.state.as_mut().unwrap().charge_rate_mw = None;
+        assert_eq!(super::battery_power_label(&status, now), "on AC . — W");
         let state = status.state.as_mut().unwrap();
         state.ac_online = false;
         state.charging = false;
         state.discharging = true;
-        for value in [-180.0, -16.8, 0.0, 12.0] {
-            status.idle_drain_percent_per_hour = Some(value);
-            assert_eq!(super::drain_value(&status, 1_000_000), Some(value));
-        }
-        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            status.idle_drain_percent_per_hour = Some(value);
-            assert_eq!(super::drain_value(&status, 1_000_000), None);
-        }
-    }
-
-    #[test]
-    fn optional_wmi_discharge_flag_does_not_override_current_service_flow() {
-        let mut status = home_snapshot();
-        let state = status.state.as_mut().unwrap();
-        state.ac_online = false;
-        state.charging = false;
-        state.discharging = false;
-        state.remaining_seconds = Some(23_040);
-        status.charging.flow = super::ChargeFlow::Discharging;
-        status.idle_drain_percent_per_hour = Some(-16.8);
-        assert_eq!(super::runtime_minutes(&status, 1_000_000), Some((6, 24)));
-        assert_eq!(super::drain_value(&status, 1_000_000), Some(-16.8));
-        status.state.as_mut().unwrap().discharging = true;
-        for flow in [super::ChargeFlow::Charging, super::ChargeFlow::Unknown] {
-            status.charging.flow = flow;
-            assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-            assert_eq!(super::drain_value(&status, 1_000_000), None);
-        }
-        status.charging.flow = super::ChargeFlow::Discharging;
-        status.charging.at_ms -= 1;
-        assert_eq!(super::runtime_minutes(&status, 1_000_000), None);
-        assert_eq!(super::drain_value(&status, 1_000_000), None);
+        state.charge_rate_mw = Some(-18_200);
+        assert_eq!(
+            super::battery_power_label(&status, now),
+            "on battery . -18.2 W"
+        );
+        assert_eq!(
+            super::battery_power_label(&status, now + 15_001),
+            "Unknown power . — W"
+        );
+        status.state.as_mut().unwrap().charge_rate_mw = Some(i32::MIN);
+        assert_eq!(super::battery_power_label(&status, now), "on battery . — W");
+        status.state.as_mut().unwrap().read_at_ms -= 1;
+        assert_eq!(
+            super::battery_power_label(&status, now),
+            "Unknown power . — W"
+        );
+        status.state = None;
+        assert_eq!(
+            super::battery_power_label(&status, now),
+            "Unknown power . — W"
+        );
     }
 
     #[test]
@@ -4454,10 +4610,7 @@ mod palette_tests {
     #[test]
     fn home_enforcement_claim_requires_writable_confirmed_state() {
         let mut snapshot = home_snapshot();
-        assert_eq!(
-            super::home_status_label(&snapshot, 1000000),
-            "Charged in Limit"
-        );
+        assert_eq!(super::home_status_label(&snapshot, 1000000), "Charged");
         snapshot.provider_error = Some("read-back unavailable".into());
         assert_eq!(super::home_status_label(&snapshot, 1000000), "Monitoring");
         assert!(!super::band_change_allowed(Some(&snapshot), false, 1000000));
@@ -4493,6 +4646,18 @@ mod palette_tests {
         assert_eq!(
             home_charge_label(Some(80), 80, true, true, ChargeFlow::Held, false),
             "Monitoring"
+        );
+        assert_eq!(
+            home_charge_label(Some(80), 80, true, false, ChargeFlow::Held, false),
+            "Charged"
+        );
+        assert_eq!(
+            home_charge_label(Some(100), 80, true, false, ChargeFlow::Held, false),
+            "Charged over limit"
+        );
+        assert_eq!(
+            home_charge_label(Some(50), 80, true, false, ChargeFlow::Charging, false),
+            "Charging"
         );
     }
     use super::palette;
@@ -4674,8 +4839,12 @@ mod palette_tests {
     fn home_density_respects_both_dimensions() {
         let compact = super::Metrics::new(980.0, 560.0);
         let tall = super::Metrics::new(980.0, 1024.0);
-        assert_eq!(tall.card_height, compact.card_height);
-        assert_eq!(tall.display_size(), compact.display_size());
+        // The scaled custom titlebar sits inside the client, so the short
+        // window shrinks its rows instead of clipping them; the tall one
+        // still hits the cap and its type ramp.
+        assert_eq!(tall.card_height, 267.0);
+        assert!((compact.card_height - 241.84).abs() < 0.05);
+        assert!(compact.display_size() <= tall.display_size());
         let short = super::Metrics::new(1920.0, 560.0);
         assert!(short.card_height * 2.0 + 12.0 + 20.0 <= 560.01);
         assert!(short.card_height < super::Metrics::new(1920.0, 1024.0).card_height);
@@ -4699,12 +4868,13 @@ mod palette_tests {
                 reference.columns,
                 reference.gap,
                 reference.card_height,
-                reference.rate_chart,
-                reference.graph_chart,
             ),
-            (320.0, 1580.0, 384.0, 2, 12.0, 394.4, 294.8, 270.0)
+            (320.0, 1580.0, 380.0, 2, 12.0, 394.4)
         );
-        assert!((reference.lower_card_width() - 518.6667).abs() < 0.001);
+        assert!((reference.rate_chart - 316.2).abs() < 0.001);
+        assert!((reference.graph_chart - 291.4).abs() < 0.001);
+        assert!((reference.lower_card_width() - 530.0).abs() < 0.001);
+        assert!((reference.app_usage_width() - 496.0).abs() < 0.001);
 
         let laptop = super::Metrics::new(1366.0, 768.0);
         assert!(!laptop.rail);
@@ -4724,12 +4894,12 @@ mod palette_tests {
                 compact.columns,
                 compact.health_width,
                 compact.gap,
-                compact.card_height,
             ),
-            (86.0, 874.0, 1, 177.35, 6.0, 267.0)
+            (86.0, 874.0, 1, 177.35, 6.0)
         );
+        assert!((compact.card_height - 241.84).abs() < 0.05);
         assert!(compact.rail);
-        assert!((compact.lower_card_width() - 287.3333).abs() < 0.001);
+        assert!((compact.lower_card_width() - 293.6118).abs() < 0.001);
 
         for width in [820.0, 900.0, 980.0, 1280.0, 1366.0, 1536.0, 1920.0] {
             let metrics = super::Metrics::new(width, 760.0);
@@ -4743,6 +4913,36 @@ mod palette_tests {
         }
         assert_eq!(super::weekday("2026-12-04"), "Fri");
         assert_eq!(super::weekday("not a date"), "—");
+    }
+
+    #[test]
+    fn caption_scales_with_the_window() {
+        // Figma 88:225 geometry at the reference size.
+        let reference = super::Metrics::new(1920.0, 1024.0);
+        assert_eq!(
+            (
+                reference.caption_height,
+                reference.caption_button,
+                reference.caption_glyph,
+                reference.caption_pad,
+                reference.caption_gap,
+            ),
+            (62.0, 38.0, 18.0, 12.0, 10.0)
+        );
+        // Smaller at the compact class, between the two at laptop size.
+        let compact = super::Metrics::new(980.0, 560.0);
+        assert!(compact.caption_height < reference.caption_height);
+        assert!(compact.caption_button < reference.caption_button);
+        assert!(compact.caption_glyph < reference.caption_glyph);
+        assert!(compact.caption_pad < reference.caption_pad);
+        assert!((compact.caption_button - 32.16).abs() < 0.05);
+        let laptop = super::Metrics::new(1366.0, 768.0);
+        assert!(laptop.caption_button > compact.caption_button);
+        assert!(laptop.caption_button < reference.caption_button);
+        // The two rows plus caption, gap and gutters fit the measured height.
+        let used =
+            compact.card_height * 2.0 + compact.caption_height + compact.gap + compact.gutter * 2.0;
+        assert!(used <= 560.01, "rows use {used} of 560");
     }
 
     #[test]

@@ -10,9 +10,6 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::charge::ChargeState;
-use crate::charging::{ChargeFlow, GAP_MS};
-
 /// One reading every five seconds. The worker ticks faster than this; the ring
 /// keeps one reading per step so the window is independent of tick tempo.
 pub const STEP_MS: u64 = 5_000;
@@ -25,11 +22,6 @@ pub const SLOPE_SPAN_MS: u64 = 10 * 60_000;
 pub const MIN_SPAN_MS: u64 = 3 * 60_000;
 pub const MAX_POINTS: usize = (WINDOW_MS / STEP_MS) as usize + 2;
 pub const MAX_PERCENT_PER_HOUR: f32 = 150.0;
-pub const DRAIN_WINDOWS_MINUTES: [u8; 4] = [3, 5, 10, 15];
-
-pub fn default_drain_window_minutes() -> u8 {
-    10
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RatePoint {
@@ -131,191 +123,9 @@ impl RateRing {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct DrainRing {
-    readings: VecDeque<Reading>,
-}
-
-impl DrainRing {
-    pub fn reset(&mut self) {
-        self.readings.clear();
-    }
-
-    pub fn push(&mut self, state: &ChargeState, flow: ChargeFlow) {
-        if state.ac_online
-            || state.charging
-            || matches!(state.windows_code, Some(6..=9))
-            || !state.percent_known
-            || state.percent > 100
-            || flow != ChargeFlow::Discharging
-        {
-            self.reset();
-            return;
-        }
-        let at_ms = state.read_at_ms;
-        if let Some(last) = self.readings.back() {
-            if at_ms <= last.at_ms || at_ms - last.at_ms > GAP_MS {
-                self.reset();
-            } else if at_ms - last.at_ms < STEP_MS {
-                return;
-            }
-        }
-        self.readings.push_back(Reading {
-            at_ms,
-            percent: state.percent,
-        });
-        let cutoff = at_ms.saturating_sub(WINDOW_MS);
-        while self
-            .readings
-            .get(1)
-            .is_some_and(|reading| reading.at_ms <= cutoff)
-        {
-            self.readings.pop_front();
-        }
-    }
-
-    /// When the window currently collecting started, so the app can say how
-    /// far into it the service is instead of showing an unexplained blank.
-    pub fn collecting_since_ms(&self) -> Option<u64> {
-        self.readings.front().map(|reading| reading.at_ms)
-    }
-
-    pub fn current(&self, now_ms: u64, minutes: u8) -> Option<f32> {
-        if !DRAIN_WINDOWS_MINUTES.contains(&minutes) {
-            return None;
-        }
-        let last = self.readings.back()?;
-        if now_ms < last.at_ms || now_ms - last.at_ms > GAP_MS {
-            return None;
-        }
-        let span_ms = u64::from(minutes) * 60_000;
-        let cutoff = last.at_ms.checked_sub(span_ms)?;
-        let before = self
-            .readings
-            .iter()
-            .rev()
-            .find(|reading| reading.at_ms <= cutoff)?;
-        let after = self
-            .readings
-            .iter()
-            .find(|reading| reading.at_ms >= cutoff)?;
-        let base = if before.at_ms == after.at_ms {
-            f64::from(before.percent)
-        } else {
-            let fraction = (cutoff - before.at_ms) as f64 / (after.at_ms - before.at_ms) as f64;
-            f64::from(before.percent)
-                + (f64::from(after.percent) - f64::from(before.percent)) * fraction
-        };
-        Some(((f64::from(last.percent) - base) * 3_600_000.0 / span_ms as f64) as f32)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::charge::ChargeState;
-    use crate::charging::ChargeFlow;
-
-    fn drain_sample(at_ms: u64, percent: u8) -> ChargeState {
-        let mut state = ChargeState::unknown(at_ms);
-        state.percent = percent;
-        state.percent_known = true;
-        state.discharging = true;
-        state
-    }
-
-    fn fill_drain(ring: &mut DrainRing, base: u64, span: u64) {
-        for elapsed in (0..=span).step_by(STEP_MS as usize) {
-            ring.push(
-                &drain_sample(base + elapsed, 90 - (elapsed / 60_000) as u8),
-                ChargeFlow::Discharging,
-            );
-        }
-    }
-
-    #[test]
-    fn drain_requires_the_full_selected_window_and_keeps_its_sign() {
-        for minutes in [3, 5, 10, 15] {
-            let mut ring = DrainRing::default();
-            let span = u64::from(minutes) * 60_000;
-            fill_drain(&mut ring, 1_000, span - STEP_MS);
-            assert_eq!(ring.current(1_000 + span - STEP_MS, minutes), None);
-            ring.push(
-                &drain_sample(1_000 + span, 90 - minutes),
-                ChargeFlow::Discharging,
-            );
-            assert_eq!(ring.current(1_000 + span, minutes), Some(-60.0));
-            assert_eq!(
-                ring.current(1_000 + span + crate::charging::GAP_MS + 1, minutes),
-                None
-            );
-            assert_eq!(ring.current(999 + span, minutes), None);
-        }
-        let mut ring = DrainRing::default();
-        for elapsed in (0..=180_000).step_by(STEP_MS as usize) {
-            ring.push(
-                &drain_sample(1_000 + elapsed, 50 + (elapsed / 60_000) as u8),
-                ChargeFlow::Discharging,
-            );
-        }
-        assert_eq!(ring.current(181_000, 3), Some(60.0));
-    }
-
-    #[test]
-    fn drain_reports_the_oldest_reading_as_the_collecting_start() {
-        let mut ring = DrainRing::default();
-        assert_eq!(ring.collecting_since_ms(), None);
-        fill_drain(&mut ring, 1_000, 120_000);
-        assert_eq!(ring.collecting_since_ms(), Some(1_000));
-        ring.reset();
-        assert_eq!(ring.collecting_since_ms(), None);
-        eprintln!("drain collecting-since 1000ms after two minutes, None when reset");
-    }
-
-    #[test]
-    fn drain_resets_on_ac_charging_unknown_invalid_and_clock_gaps() {
-        for transition in 0..9 {
-            let mut ring = DrainRing::default();
-            fill_drain(&mut ring, 1_000, 180_000);
-            assert!(ring.current(181_000, 3).is_some());
-            let mut state = drain_sample(186_000, 87);
-            let mut flow = ChargeFlow::Discharging;
-            match transition {
-                0 => state.ac_online = true,
-                1 => state.charging = true,
-                2 => state.percent_known = false,
-                3 => state.percent = 101,
-                4 => flow = ChargeFlow::Unknown,
-                5 => flow = ChargeFlow::Charging,
-                6 => state.read_at_ms += crate::charging::GAP_MS,
-                7 => state.read_at_ms = 1_000,
-                8 => state.windows_code = Some(6),
-                _ => unreachable!(),
-            }
-            ring.push(&state, flow);
-            assert_eq!(
-                ring.current(state.read_at_ms, 3),
-                None,
-                "transition {transition}"
-            );
-        }
-    }
-
-    #[test]
-    fn drain_interpolates_a_contiguous_full_window_and_bounds_retention() {
-        let mut ring = DrainRing::default();
-        for step in 0..=200 {
-            ring.push(
-                &drain_sample(1_000 + step * 7_000, 90 - (step / 10) as u8),
-                ChargeFlow::Discharging,
-            );
-        }
-        assert!(ring.current(1_401_000, 15).is_some());
-        assert!(ring.readings.len() <= MAX_POINTS);
-        assert_eq!(ring.current(1_401_000, 4), None);
-        ring.reset();
-        assert_eq!(ring.current(1_401_000, 3), None);
-    }
 
     fn fill(ring: &mut RateRing, from: u8, to: u8, step_percent: i16, step_ms: u64) {
         let mut percent = from as i16;

@@ -77,7 +77,6 @@ fn is_mutation(request: &Request) -> bool {
         request,
         Request::SetBand { .. }
             | Request::SetPolicy { .. }
-            | Request::SetDrainWindow { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
             | Request::ApplyOnce
@@ -176,7 +175,6 @@ mod tests {
 
     #[test]
     fn mutation_requests_are_version_gated() {
-        assert!(is_mutation(&Request::SetDrainWindow { minutes: 10 }));
         assert!(is_mutation(&Request::ApplyOnce));
         assert!(is_mutation(&Request::SetBiosSetting {
             id: "setting".into(),

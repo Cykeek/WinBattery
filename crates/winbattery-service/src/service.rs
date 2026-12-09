@@ -19,9 +19,10 @@ use winbattery_core::ipc::{
 };
 use winbattery_core::policy::{BiosPolicy, effective_mode};
 use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, ProviderError};
-use winbattery_core::rate::{DRAIN_WINDOWS_MINUTES, DrainRing, RateRing};
+use winbattery_core::rate::RateRing;
 use winbattery_core::ticker::Ticker;
 
+use crate::appusage::AppUsageTracker;
 use crate::engine::Engine;
 use crate::provider::Provider;
 use crate::record::Store;
@@ -41,10 +42,6 @@ pub enum Command {
     },
     SetPolicy {
         policy: BiosPolicy,
-        reply: oneshot::Sender<Response>,
-    },
-    SetDrainWindow {
-        minutes: u8,
         reply: oneshot::Sender<Response>,
     },
     Resolve {
@@ -148,7 +145,8 @@ pub struct Worker<P = Provider> {
     /// says it is collecting.
     rates: RateRing,
     rate_last_at_ms: Option<u64>,
-    drain: DrainRing,
+    /// Estimated per-app usage: measured CPU time attributed to measured drain.
+    app_usage: AppUsageTracker,
     /// The daily record and the seal that vouches for it.
     store: Store,
 }
@@ -220,15 +218,8 @@ impl<P: ChargeControl> Worker<P> {
         };
         let features = inventory.as_ref().map(charge_features).unwrap_or_default();
         let band = ChargeBand::new(settings.stop, DEFAULT_DELTA)?;
-        if !DRAIN_WINDOWS_MINUTES.contains(&settings.drain_window_minutes) {
-            anyhow::bail!("drain window must be 3, 5, 10, or 15 minutes");
-        }
         let mut engine = Engine::new(band, settings.policy);
         engine.set_features(features);
-        let mut drain = DrainRing::default();
-        if let Some(state) = &state {
-            drain.push(state, charging_report.flow);
-        }
 
         let mut worker = Self {
             provider,
@@ -261,7 +252,7 @@ impl<P: ChargeControl> Worker<P> {
             verify: None,
             rates: RateRing::new(),
             rate_last_at_ms,
-            drain,
+            app_usage: AppUsageTracker::new(now_ms()),
             store,
         };
         worker.observe(now_ms());
@@ -292,6 +283,12 @@ impl<P: ChargeControl> Worker<P> {
 
     pub fn tick(&mut self, apply: bool) -> Result<()> {
         let result = self.tick_control(apply);
+        let capacity = self
+            .health
+            .as_ref()
+            .and_then(|health| health.full_charge_capacity_mwh);
+        self.app_usage
+            .sample(now_ms(), self.last_state.as_ref(), capacity);
         if result.is_ok() {
             self.refresh_health(now_ms());
         } else {
@@ -352,7 +349,6 @@ impl<P: ChargeControl> Worker<P> {
             Err(error) => {
                 let error = anyhow::Error::new(error).context(Code::FirmwareRead);
                 self.reset_rate();
-                self.drain.reset();
                 self.last_error = Some(error.to_string());
                 self.last_error_code = Some(diagnostic_code(&error));
                 return Err(error);
@@ -649,42 +645,6 @@ impl<P: ChargeControl> Worker<P> {
             self.reset_rate();
         }
         self.charging_report = report;
-        self.drain.push(&state, self.charging_report.flow);
-        {
-            let flow = self.charging_report.flow;
-            let reason = if state.ac_online {
-                "ac_online"
-            } else if state.charging {
-                "charging"
-            } else if matches!(state.windows_code, Some(6..=9)) {
-                "windows_code_6_to_9"
-            } else if !state.percent_known {
-                "percent_unknown"
-            } else if state.percent > 100 {
-                "percent_over_100"
-            } else if flow != ChargeFlow::Discharging {
-                "flow_not_discharging"
-            } else {
-                "collecting"
-            };
-            let window = self.settings.drain_window_minutes;
-            let drain_value = self.drain.current(now_ms(), window);
-            crate::log::detailed(
-                Level::Debug,
-                "sensor.drain_state",
-                "drain collection state",
-                None,
-                None,
-                None,
-                serde_json::json!({
-                    "eligible": reason == "collecting",
-                    "reason": reason,
-                    "drain_window_minutes": window,
-                    "drain_percent_per_hour": drain_value,
-                    "flow": format!("{flow:?}"),
-                }),
-            );
-        }
         self.last_state = Some(state);
     }
 
@@ -902,17 +862,13 @@ impl<P: ChargeControl> Worker<P> {
                 .unwrap_or_default(),
             charging: self.charging_report.clone(),
             rate: self.rates.series(),
-            drain_window_minutes: self.settings.drain_window_minutes,
-            idle_drain_percent_per_hour: self
-                .drain
-                .current(now_ms(), self.settings.drain_window_minutes),
-            drain_collecting_since_ms: self.drain.collecting_since_ms(),
             history: self.store.published(),
             record: self.store.status(),
             health: self
                 .health
                 .clone()
                 .filter(|health| health.is_current(now_ms())),
+            app_usage: self.app_usage.snapshot(now_ms()),
             // The moment the pack was read, not the moment this reply was
             // built: a snapshot that stamps itself with the reply time hides a
             // worker that stopped reading, which is what the owner saw.
@@ -924,8 +880,6 @@ impl<P: ChargeControl> Worker<P> {
         };
         if !status.reading_is_current(now_ms()) {
             status.effective = winbattery_core::policy::EffectiveMode::Monitor;
-            status.idle_drain_percent_per_hour = None;
-            status.drain_collecting_since_ms = None;
         }
         status
     }
@@ -975,19 +929,6 @@ impl<P: ChargeControl> Worker<P> {
         self.engine.set_policy(policy);
     }
 
-    fn set_drain_window(&mut self, minutes: u8) -> Result<()> {
-        if !DRAIN_WINDOWS_MINUTES.contains(&minutes) {
-            return Err(anyhow::anyhow!(
-                "drain window must be 3, 5, 10, or 15 minutes"
-            ))
-            .context(Code::InvalidRequest);
-        }
-        let mut settings = self.settings;
-        settings.drain_window_minutes = minutes;
-        self.persist_settings(settings)
-            .context("persisting drain window")
-    }
-
     pub fn resolve(&mut self, resolution: ConflictResolution) -> Result<()> {
         match resolution {
             ConflictResolution::UseBios => {
@@ -1019,7 +960,6 @@ impl<P: ChargeControl> Worker<P> {
             | Command::Diagnostics(reply)
             | Command::SetBand { reply, .. }
             | Command::SetPolicy { reply, .. }
-            | Command::SetDrainWindow { reply, .. }
             | Command::Resolve { reply, .. }
             | Command::RestoreAuto { reply }
             | Command::ApplyOnce { reply }
@@ -1066,11 +1006,6 @@ impl<P: ChargeControl> Worker<P> {
             }
             Command::Resolve { resolution, reply } => {
                 let result = self.resolve(resolution);
-                let response = self.mutation_response(result);
-                let _ = reply.send(response);
-            }
-            Command::SetDrainWindow { minutes, reply } => {
-                let result = self.set_drain_window(minutes);
                 let response = self.mutation_response(result);
                 let _ = reply.send(response);
             }
@@ -1251,7 +1186,6 @@ impl<P: ChargeControl> Worker<P> {
                 serde_json::json!({
                     "stop": settings.stop,
                     "policy": format!("{:?}", settings.policy),
-                    "drain_window_minutes": settings.drain_window_minutes,
                 }),
             );
             return Err(error);
@@ -1268,7 +1202,6 @@ impl<P: ChargeControl> Worker<P> {
             serde_json::json!({
                 "stop": self.settings.stop,
                 "policy": format!("{:?}", self.settings.policy),
-                "drain_window_minutes": self.settings.drain_window_minutes,
             }),
         );
         Ok(())
@@ -1389,7 +1322,6 @@ fn command_name(command: &Command) -> &'static str {
         Command::Diagnostics(_) => "get_diagnostics",
         Command::SetBand { .. } => "set_band",
         Command::SetPolicy { .. } => "set_policy",
-        Command::SetDrainWindow { .. } => "set_drain_window",
         Command::Resolve { .. } => "resolve_conflict",
         Command::RestoreAuto { .. } => "restore_auto",
         Command::ApplyOnce { .. } => "apply_once",
@@ -1487,11 +1419,7 @@ pub fn run_console(stop: u8, policy: BiosPolicy, apply: bool, once: bool) -> Res
     if apply {
         anyhow::bail!("console firmware writes are disabled; use the LocalSystem service");
     }
-    let settings = Settings {
-        stop,
-        policy,
-        ..Settings::default()
-    };
+    let settings = Settings { stop, policy };
     let mut worker = Worker::initialize(
         Provider::detect(),
         settings,
@@ -1647,7 +1575,6 @@ mod health_tests {
             Settings {
                 stop: 80,
                 policy: BiosPolicy::Always,
-                ..Settings::default()
             },
             |_| Ok(()),
             Store::disabled(),
@@ -1667,15 +1594,6 @@ mod health_tests {
         )
         .unwrap();
         assert!(status.health.is_none());
-        let value = serde_json::to_value(status).unwrap();
-        assert_eq!(
-            value.get("drain_window_minutes"),
-            Some(&serde_json::json!(10))
-        );
-        assert_eq!(
-            value.get("idle_drain_percent_per_hour"),
-            Some(&serde_json::Value::Null)
-        );
     }
 
     #[test]

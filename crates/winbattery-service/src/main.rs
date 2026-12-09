@@ -6,6 +6,7 @@ compile_error!(
     "WinBattery targets Windows only: the service registers with the SCM and reads WMI."
 );
 
+mod appusage;
 mod client;
 mod engine;
 mod log;

@@ -44,6 +44,8 @@ pub struct ChargeState {
     /// neither charging nor discharging while a limit holds it.
     #[serde(default)]
     pub discharging: bool,
+    /// Net battery power in absolute milliwatts: positive into the pack,
+    /// negative out. None when rate, identity or units cannot be validated.
     pub charge_rate_mw: Option<i32>,
     #[serde(default)]
     pub remaining_seconds: Option<u32>,
