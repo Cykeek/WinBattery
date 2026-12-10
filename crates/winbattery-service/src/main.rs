@@ -8,6 +8,8 @@ compile_error!(
 
 mod appusage;
 mod client;
+mod diagtrack;
+mod energy;
 mod engine;
 mod log;
 mod pipe;
@@ -350,6 +352,9 @@ fn print_response(response: Response) -> anyhow::Result<()> {
             code.unwrap_or(winbattery_core::error_codes::DiagnosticCode::Internal)
         ),
         Response::Mutation(outcome) if !outcome.completed => anyhow::bail!(outcome.message),
+        Response::TelemetryCollection {
+            error: Some(error), ..
+        } => anyhow::bail!(error),
         _ => Ok(()),
     }
 }

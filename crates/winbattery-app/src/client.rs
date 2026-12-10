@@ -281,6 +281,7 @@ pub(crate) fn request_name(request: &Request) -> &'static str {
         Request::Ping => "ping",
         Request::GetStatus => "get_status",
         Request::GetDiagnostics => "get_diagnostics",
+        Request::SetTelemetryCollection { .. } => "set_telemetry_collection",
         Request::SetBand { .. } => "set_band",
         Request::SetPolicy { .. } => "set_policy",
         Request::ResolveConflict { .. } => "resolve_conflict",
@@ -299,6 +300,9 @@ fn request_fields(request: &Request, name: &str, mutation: bool) -> serde_json::
     match request {
         Request::SetBand { stop } => {
             fields.insert("stop".into(), serde_json::json!(stop));
+        }
+        Request::SetTelemetryCollection { enabled } => {
+            fields.insert("enabled".into(), serde_json::json!(enabled));
         }
         Request::SetPolicy { policy } => {
             fields.insert("policy".into(), serde_json::json!(format!("{policy:?}")));
@@ -365,6 +369,9 @@ fn status_summary(status: &StatusSnapshot) -> serde_json::Value {
 fn response_summary(response: &Response) -> serde_json::Value {
     match response {
         Response::Pong => serde_json::json!({"response": "pong"}),
+        Response::TelemetryCollection { state, error } => {
+            serde_json::json!({"response": "telemetry_collection", "state": state, "error": error})
+        }
         Response::Status(status) => status_summary(status),
         Response::Diagnostics(diagnostics) => {
             let mut summary = status_summary(&diagnostics.status);
@@ -408,6 +415,7 @@ pub(crate) fn is_mutation(request: &Request) -> bool {
     matches!(
         request,
         Request::SetBand { .. }
+            | Request::SetTelemetryCollection { .. }
             | Request::SetPolicy { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto

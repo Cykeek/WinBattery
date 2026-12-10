@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::notifications::{Notice, NoticeAction, Severity};
-use crate::{Palette, WinBattery, activation_key, measured_height, mono_text, next_tab, txt};
+use crate::{Palette, WinBattery, measured_height, mono_text, next_tab, txt};
 
 const WIDTH: f32 = 415.0;
 const PADDING: f32 = 21.0;
@@ -100,6 +100,95 @@ impl NoticeExit {
 }
 
 impl WinBattery {
+    pub(crate) fn sync_popup(
+        &mut self,
+        topic: crate::notifications::Topic,
+        body: Option<String>,
+        action: Option<NoticeAction>,
+    ) {
+        let now = Instant::now();
+        let before = self
+            .notifications
+            .items()
+            .iter()
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>();
+        let removed = self.notifications.sync_condition(topic, body, action, now);
+        for notice in removed {
+            self.notification_hovered_cards
+                .retain(|id| *id != notice.id);
+            self.record_notification_exit(notice, now);
+        }
+        let after = self
+            .notifications
+            .items()
+            .iter()
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>();
+        if before != after {
+            crate::log::debug(
+                "notification.condition",
+                format!("{topic:?}: visible IDs {after:?}"),
+            );
+        }
+    }
+
+    fn notification_action_enabled(&self, action: &NoticeAction) -> bool {
+        if matches!(
+            action,
+            NoticeAction::Acknowledge
+                | NoticeAction::CopyError
+                | NoticeAction::Cancel
+                | NoticeAction::Settings
+        ) {
+            return true;
+        }
+        if self.busy {
+            return false;
+        }
+        if matches!(action, NoticeAction::Refresh | NoticeAction::RetryService) {
+            return self.startup != crate::Startup::Starting;
+        }
+        if self.startup != crate::Startup::Ready {
+            return false;
+        }
+        let now = winbattery_core::now_ms();
+        if !self.status.as_ref().is_some_and(|status| {
+            status.updated_at_ms > 0
+                && status.updated_at_ms <= now
+                && now - status.updated_at_ms <= 15_000
+        }) {
+            return false;
+        }
+        match action {
+            NoticeAction::SetLimit(stop) => {
+                winbattery_core::band::ChargeBand::new(*stop, 5).is_ok()
+                    && crate::band_change_allowed(
+                        self.status.as_ref(),
+                        self.busy,
+                        winbattery_core::now_ms(),
+                    )
+            }
+            NoticeAction::Restore => {
+                crate::bios_controls::restore_block(self.status.as_ref()).is_none()
+            }
+            NoticeAction::ConfirmBios(edit) => self.bios_edit_allowed(edit),
+            NoticeAction::RetryFirmware => self
+                .status
+                .as_ref()
+                .is_some_and(crate::bios_controls::retry_available),
+            NoticeAction::RetryConflict | NoticeAction::UseBios => {
+                self.status.as_ref().is_some_and(|status| {
+                    matches!(
+                        status.conflict,
+                        winbattery_core::conflict::ConflictState::Degraded { .. }
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn record_notification_exit(&mut self, notice: Notice, at: Instant) {
         let painted = self
             .notification_positions
@@ -164,8 +253,25 @@ impl WinBattery {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if !self.notifications.items().iter().any(|notice| {
+            notice.id == id
+                && (notice.action.as_ref() == Some(&action)
+                    || notice
+                        .action
+                        .as_ref()
+                        .and_then(NoticeAction::secondary)
+                        .as_ref()
+                        == Some(&action))
+        }) || !self.notification_action_enabled(&action)
+        {
+            return;
+        }
+        crate::log::debug(
+            "notification.action",
+            format!("notice {id}: {}", action.label()),
+        );
         match action {
-            NoticeAction::Acknowledge => {}
+            NoticeAction::Acknowledge | NoticeAction::Cancel => {}
             NoticeAction::CopyError => {
                 if let Some(notice) = self
                     .notifications
@@ -176,6 +282,29 @@ impl WinBattery {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(notice.clipboard_text()));
                 }
                 return;
+            }
+            NoticeAction::SetLimit(stop) => self.set_band(stop, cx),
+            NoticeAction::Restore => self.restore(cx),
+            NoticeAction::ConfirmBios(edit) => self.confirm_bios_edit(edit, cx),
+            NoticeAction::RetryService => {
+                if self.startup == crate::Startup::Ready {
+                    self.refresh(cx);
+                } else {
+                    self.busy = true;
+                    self.ensure_service(cx);
+                }
+            }
+            NoticeAction::Refresh => self.refresh(cx),
+            NoticeAction::RetryFirmware => self.retry_firmware(cx),
+            NoticeAction::RetryConflict => {
+                self.resolve(winbattery_core::conflict::ConflictResolution::Retry, cx)
+            }
+            NoticeAction::UseBios => {
+                self.resolve(winbattery_core::conflict::ConflictResolution::UseBios, cx)
+            }
+            NoticeAction::Settings => {
+                self.page = crate::Page::Settings;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
         }
         self.dismiss_notification(id, window, cx);
@@ -212,47 +341,65 @@ impl WinBattery {
         if let Some(detail) = &notice.detail {
             text = text.child(txt(detail.clone(), layout.detail_size, p.muted).line_clamp(2));
         }
-        if let Some(action) = notice.action {
-            let label = match action {
-                NoticeAction::Acknowledge => "Marked as read",
-                NoticeAction::CopyError => "Copy error to clipboard",
-            };
-            let mut button = div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "notice-action-{id}"
-                ))))
-                .px(px(layout.action_padding_x))
-                .py(px(layout.action_padding_y))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgba(p.border))
-                .bg(rgba(p.surface))
-                .text_size(px(layout.action_size))
-                .text_color(rgba(p.text))
-                .child(label);
-            let enabled = interactive;
-            if enabled {
-                button = button
-                    .tab_index(next_tab())
-                    .cursor_pointer()
-                    .focus(move |s| s.border_color(rgba(p.text)))
-                    .hover(move |s| s.bg(rgba(p.surface_hover)))
-                    .active(move |s| s.bg(rgba(p.bg)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.notification_action(id, action, window, cx)
-                    }))
-                    .on_key_down(cx.listener(
-                        move |this, event: &gpui::KeyDownEvent, window, cx| {
-                            if activation_key(&event.keystroke.key) {
-                                this.notification_action(id, action, window, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ));
-            } else if interactive {
-                button = button.opacity(0.5);
+        if notice.action.as_ref().is_some_and(|action| {
+            matches!(
+                action,
+                NoticeAction::SetLimit(_) | NoticeAction::Restore | NoticeAction::ConfirmBios(_)
+            ) && !self.notification_action_enabled(action)
+        }) {
+            text = text.child(txt(
+                if self.busy {
+                    "Waiting for the current request…"
+                } else {
+                    "State changed or unavailable. Cancel, refresh, then choose again."
+                },
+                layout.detail_size,
+                p.muted,
+            ));
+        }
+        if let Some(action) = &notice.action {
+            let mut buttons = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(layout.gap))
+                .pt(px(layout.action_padding_y));
+            for (index, action) in action
+                .secondary()
+                .into_iter()
+                .chain([action.clone()])
+                .enumerate()
+            {
+                let label = action.label();
+                let mut button = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "notice-action-{id}-{index}"
+                    ))))
+                    .px(px(layout.action_padding_x))
+                    .py(px(layout.action_padding_y))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .bg(rgba(p.surface))
+                    .text_size(px(layout.action_size))
+                    .text_color(rgba(p.text))
+                    .child(label);
+                let enabled = interactive && self.notification_action_enabled(&action);
+                if enabled {
+                    button = button
+                        .tab_index(next_tab())
+                        .cursor_pointer()
+                        .map(|button| crate::focus_ring(button, p))
+                        .hover(move |s| s.bg(rgba(p.surface_hover)))
+                        .active(move |s| s.bg(rgba(p.bg)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.notification_action(id, action.clone(), window, cx)
+                        }));
+                } else if interactive {
+                    button = button.opacity(0.5);
+                }
+                buttons = buttons.child(button);
             }
-            text = text.child(div().flex().pt(px(layout.action_padding_y)).child(button));
+            text = text.child(buttons);
         }
         let mut close = div()
             .id(ElementId::Name(SharedString::from(format!(
@@ -277,24 +424,15 @@ impl WinBattery {
                     .text_color(rgba(p.text)),
             );
         if interactive {
-            close =
-                close
-                    .tab_index(next_tab())
-                    .cursor_pointer()
-                    .focus(move |s| s.border_color(rgba(p.text)))
-                    .hover(move |s| s.bg(rgba(p.surface_hover)))
-                    .active(move |s| s.bg(rgba(p.bg)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dismiss_notification(id, window, cx)
-                    }))
-                    .on_key_down(cx.listener(
-                        move |this, event: &gpui::KeyDownEvent, window, cx| {
-                            if activation_key(&event.keystroke.key) {
-                                this.dismiss_notification(id, window, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ));
+            close = close
+                .tab_index(next_tab())
+                .cursor_pointer()
+                .map(|button| crate::focus_ring(button, p))
+                .hover(move |s| s.bg(rgba(p.surface_hover)))
+                .active(move |s| s.bg(rgba(p.bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_notification(id, window, cx)
+                }));
         }
         let card = div()
             .id(ElementId::Name(SharedString::from(format!("notice-{id}"))))
@@ -307,7 +445,7 @@ impl WinBattery {
             .border_1()
             .border_color(rgba(p.border))
             .bg(rgba(p.surface))
-            .occlude()
+            .block_mouse_except_scroll()
             .child(
                 gpui::svg()
                     .path(if notice.severity == Severity::Success {
@@ -320,7 +458,7 @@ impl WinBattery {
                     .text_color(rgba(color)),
             )
             .child(text)
-            .when(notice.action == Some(NoticeAction::CopyError), |this| {
+            .when(notice.action != Some(NoticeAction::Acknowledge), |this| {
                 this.child(close)
             });
         let card = if interactive {
@@ -427,6 +565,7 @@ impl WinBattery {
             .w(px(layout.width))
             .h(px(viewport.height))
             .id("notification-stack")
+            .occlude()
             .track_focus(
                 &self
                     .notification_focus

@@ -12,6 +12,7 @@ pub mod classify;
 pub mod conflict;
 pub mod devlog;
 pub mod diagnostics;
+pub mod energy;
 pub mod error_codes;
 pub mod health;
 pub mod history;

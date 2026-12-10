@@ -15,11 +15,81 @@ pub(crate) enum Severity {
     Info,
 }
 
-/// Acknowledgment/copy only; the center never retries a request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NoticeAction {
     Acknowledge,
     CopyError,
+    Cancel,
+    SetLimit(u8),
+    Restore,
+    ConfirmBios(crate::bios_controls::PendingEdit),
+    RetryService,
+    Refresh,
+    RetryFirmware,
+    RetryConflict,
+    UseBios,
+    Settings,
+}
+
+impl NoticeAction {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Acknowledge => "Marked as read",
+            Self::CopyError => "Copy error to clipboard",
+            Self::Cancel => "Cancel",
+            Self::SetLimit(_) => "Set limit",
+            Self::Restore => "Restore",
+            Self::ConfirmBios(_) => "Confirm change",
+            Self::RetryService | Self::RetryConflict => "Retry",
+            Self::Refresh => "Refresh status",
+            Self::RetryFirmware => "Retry pending writes",
+            Self::UseBios => "Use BIOS",
+            Self::Settings => "Review in Settings",
+        }
+    }
+
+    pub(crate) fn secondary(&self) -> Option<Self> {
+        match self {
+            Self::SetLimit(_) | Self::Restore | Self::ConfirmBios(_) => Some(Self::Cancel),
+            Self::CopyError => Some(Self::Refresh),
+            Self::RetryService => Some(Self::CopyError),
+            Self::RetryConflict => Some(Self::UseBios),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Topic {
+    Decision,
+    Conflict,
+    History,
+    Firmware,
+    Inventory,
+    Battery,
+    Telemetry,
+}
+
+pub(crate) fn status_conditions(
+    status: &winbattery_core::ipc::StatusSnapshot,
+) -> Vec<(Topic, Option<String>, Option<NoticeAction>)> {
+    use winbattery_core::conflict::{ConflictState, DegradedReason};
+    let (conflict, action) = match &status.conflict {
+        ConflictState::Degraded { reason, .. } => (Some(match reason {
+            DegradedReason::WriteRejected => "Firmware ignored the change. The last write did not stick. WinBattery has stopped enforcing.",
+            DegradedReason::BiosOverride => "Firmware is overriding the limit. Charging rose past your limit. WinBattery has paused.",
+        }.into()), Some(NoticeAction::RetryConflict)),
+        ConflictState::OverrideSuspected { percent, .. } => (Some(format!("Charging above the limit: battery is at {percent}% while inhibit is active. Watching for firmware interference.")), Some(NoticeAction::Settings)),
+        _ => (None, None),
+    };
+    vec![
+        (Topic::Conflict, conflict, action),
+        (Topic::History, (status.record.incident_at_ms > 0).then(|| "History changed. The saved record was changed outside WinBattery. The old file was kept aside; only days after that change are shown.".into()), Some(NoticeAction::Settings)),
+        (Topic::Firmware, status.provider_error.clone().map(|error| format!("Firmware outcome uncertain: {error}. Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.")), Some(NoticeAction::RetryFirmware)),
+        (Topic::Inventory, status.inventory_error.clone().map(|error| format!("BIOS inventory unavailable: {error}")), Some(NoticeAction::Refresh)),
+        (Topic::Battery, status.last_error.clone(), Some(NoticeAction::Refresh)),
+        (Topic::Telemetry, status.telemetry_collection.as_ref().and_then(|state| state.error.clone()), Some(NoticeAction::Refresh)),
+    ]
 }
 
 pub(crate) fn process_message(
@@ -100,6 +170,7 @@ pub(crate) struct Notice {
     remaining: Option<Duration>,
     updated_at: Instant,
     service_status: bool,
+    topic: Option<Topic>,
 }
 
 /// Three visible notices and at most sixteen pending notices.
@@ -109,6 +180,7 @@ pub(crate) struct Center {
     pending: VecDeque<Notice>,
     last_id: u64,
     paused: bool,
+    conditions: Vec<(Topic, String, Option<NoticeAction>)>,
 }
 
 impl Center {
@@ -124,7 +196,9 @@ impl Center {
         now: Instant,
     ) -> u64 {
         let persistent = matches!(severity, Severity::Warning | Severity::Error)
-            || action == Some(NoticeAction::CopyError);
+            || action
+                .as_ref()
+                .is_some_and(|action| !matches!(action, NoticeAction::Acknowledge));
         self.push_notice(
             Notice {
                 id: 0,
@@ -137,6 +211,7 @@ impl Center {
                 remaining: (!persistent).then_some(CONFIRMATION_LIFETIME),
                 updated_at: now,
                 service_status: false,
+                topic: None,
             },
             now,
         )
@@ -174,15 +249,77 @@ impl Center {
                 body,
                 detail,
                 severity,
-                action: Some(NoticeAction::Acknowledge),
+                action: Some(if severity == Severity::Error {
+                    NoticeAction::RetryService
+                } else {
+                    NoticeAction::Acknowledge
+                }),
                 created_at: now,
                 remaining: Some(lifetime),
                 updated_at: now,
                 service_status: true,
+                topic: None,
             },
             now,
         );
         (id, removed)
+    }
+
+    pub(crate) fn sync_condition(
+        &mut self,
+        topic: Topic,
+        body: Option<String>,
+        action: Option<NoticeAction>,
+        now: Instant,
+    ) -> Vec<Notice> {
+        if self
+            .conditions
+            .iter()
+            .any(|(key, previous, previous_action)| {
+                *key == topic && body.as_ref() == Some(previous) && action == *previous_action
+            })
+        {
+            return Vec::new();
+        }
+        self.conditions.retain(|(key, _, _)| *key != topic);
+        let mut removed = Vec::new();
+        self.visible.retain(|notice| {
+            if notice.topic == Some(topic) {
+                removed.push(notice.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.pending.retain(|notice| notice.topic != Some(topic));
+        if let Some(body) = body {
+            let id = self.push(
+                if topic == Topic::Decision {
+                    "Confirm change"
+                } else {
+                    "Needs attention"
+                }
+                .into(),
+                body.clone(),
+                None,
+                Severity::Warning,
+                action.clone(),
+                now,
+            );
+            if id != 0 {
+                if let Some(notice) = self
+                    .visible
+                    .iter_mut()
+                    .chain(self.pending.iter_mut())
+                    .find(|notice| notice.id == id)
+                {
+                    notice.topic = Some(topic);
+                }
+                self.conditions.push((topic, body, action));
+            }
+        }
+        self.tick(now);
+        removed
     }
 
     fn push_notice(&mut self, mut notice: Notice, now: Instant) -> u64 {
@@ -232,9 +369,17 @@ impl Center {
     /// Removes an exact visible or pending ID; call `tick(now)` to fill a freed slot.
     pub(crate) fn dismiss(&mut self, id: u64) -> bool {
         if let Some(index) = self.visible.iter().position(|notice| notice.id == id) {
+            if self.visible[index].topic == Some(Topic::Decision) {
+                self.conditions
+                    .retain(|(topic, _, _)| *topic != Topic::Decision);
+            }
             self.visible.remove(index);
             true
         } else if let Some(index) = self.pending.iter().position(|notice| notice.id == id) {
+            if self.pending[index].topic == Some(Topic::Decision) {
+                self.conditions
+                    .retain(|(topic, _, _)| *topic != Topic::Decision);
+            }
             self.pending.remove(index);
             true
         } else {
@@ -350,6 +495,98 @@ mod tests {
         (0..MAX_VISIBLE)
             .map(|_| push(center, Severity::Warning, None, now))
             .collect()
+    }
+
+    #[test]
+    fn decision_survives_timeout_cancel_and_replaced_ids_cannot_submit() {
+        let now = Instant::now();
+        let mut center = Center::default();
+        center.sync_condition(
+            Topic::Decision,
+            Some("Set 80%?".into()),
+            Some(NoticeAction::SetLimit(80)),
+            now,
+        );
+        let first = center.items()[0].id;
+        center.tick(at(now, 60_000));
+        assert_eq!(center.items()[0].id, first);
+        center.sync_condition(
+            Topic::Decision,
+            Some("Set 85%?".into()),
+            Some(NoticeAction::SetLimit(85)),
+            at(now, 60_000),
+        );
+        assert!(!center.dismiss(first));
+        let second = center.items()[0].id;
+        assert_eq!(center.items()[0].action, Some(NoticeAction::SetLimit(85)));
+        assert!(center.dismiss(second));
+        assert!(!center.dismiss(second));
+        assert!(center.items().is_empty());
+    }
+
+    #[test]
+    fn condition_poll_deduplicates_after_dismissal_until_changed_or_cleared() {
+        let now = Instant::now();
+        let mut center = Center::default();
+        for _ in 0..5 {
+            center.sync_condition(
+                Topic::History,
+                Some("History changed".into()),
+                Some(NoticeAction::Settings),
+                now,
+            );
+        }
+        assert_eq!(center.items().len(), 1);
+        let first = center.items()[0].id;
+        center.dismiss(first);
+        center.sync_condition(
+            Topic::History,
+            Some("History changed".into()),
+            Some(NoticeAction::Settings),
+            now,
+        );
+        assert!(center.items().is_empty());
+        center.sync_condition(Topic::History, None, None, now);
+        center.sync_condition(
+            Topic::History,
+            Some("History changed".into()),
+            Some(NoticeAction::Settings),
+            now,
+        );
+        assert_ne!(center.items()[0].id, first);
+        center.sync_condition(
+            Topic::History,
+            Some("New incident".into()),
+            Some(NoticeAction::Settings),
+            now,
+        );
+        assert_eq!(center.items().len(), 1);
+        assert_eq!(center.items()[0].body, "New incident");
+    }
+
+    #[test]
+    fn cancel_queued_decision_allows_same_choice_again() {
+        let now = Instant::now();
+        let mut center = Center::default();
+        fill_alerts(&mut center, now);
+        center.sync_condition(
+            Topic::Decision,
+            Some("Set limit?".into()),
+            Some(NoticeAction::SetLimit(80)),
+            now,
+        );
+        let id = center.pending[0].id;
+        assert!(center.dismiss(id));
+        center.sync_condition(
+            Topic::Decision,
+            Some("Set limit?".into()),
+            Some(NoticeAction::SetLimit(80)),
+            now,
+        );
+        assert_eq!(center.pending_count(), 1);
+        assert_ne!(center.pending[0].id, id);
+        center.sync_condition(Topic::Decision, None, None, now);
+        assert_eq!(center.pending_count(), 0);
     }
 
     #[test]

@@ -314,6 +314,53 @@ fn stale_or_missing_reading_does_not_claim_enforcement() {
 }
 
 #[test]
+fn energy_status_uses_only_fresh_cache_without_refreshing_battery_time() {
+    use winbattery_core::energy::{EnergyChannel, EnergyTelemetry};
+
+    let mut worker = worker(BiosPolicy::Always);
+    let battery_at_ms = now_ms().saturating_sub(30_000);
+    worker.last_state.as_mut().unwrap().read_at_ms = battery_at_ms;
+    assert!(worker.status().energy.is_none());
+    let mut legacy = serde_json::to_value(worker.status()).unwrap();
+    legacy.as_object_mut().unwrap().remove("energy");
+    assert!(
+        serde_json::from_value::<StatusSnapshot>(legacy)
+            .unwrap()
+            .energy
+            .is_none()
+    );
+    let telemetry = EnergyTelemetry {
+        source: "test".into(),
+        unit: "mWh / W".into(),
+        measured_at_ms: now_ms(),
+        channels: vec![EnergyChannel {
+            name: "channel".into(),
+            coverage: "test".into(),
+            interval_ms: 1,
+            energy_mwh: 1.0,
+            average_watts: 1.0,
+        }],
+    };
+    worker.energy_snapshot = Some(telemetry.clone());
+    let status = worker.status();
+    assert_eq!(status.energy, Some(telemetry));
+    assert_eq!(status.updated_at_ms, battery_at_ms);
+    assert_eq!(
+        status.effective,
+        winbattery_core::policy::EffectiveMode::Monitor
+    );
+    worker.energy_snapshot.as_mut().unwrap().channels[0].interval_ms = 0;
+    assert!(worker.status().energy.is_none());
+    worker.energy_snapshot.as_mut().unwrap().channels[0].interval_ms = 1;
+    worker.energy_snapshot.as_mut().unwrap().measured_at_ms = now_ms().saturating_sub(30_000);
+    assert!(worker.status().energy.is_none());
+    worker.energy_snapshot.as_mut().unwrap().measured_at_ms = u64::MAX;
+    assert!(worker.status().energy.is_none());
+    assert_eq!(worker.status().updated_at_ms, battery_at_ms);
+    assert!(worker.provider.writes.is_empty());
+}
+
+#[test]
 fn current_reading_requires_matching_fresh_timestamps_and_no_error() {
     let mut status = worker(BiosPolicy::Always).status();
     status.updated_at_ms = 100_000;
@@ -381,6 +428,8 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         rates: RateRing::new(),
         rate_last_at_ms,
         app_usage: AppUsageTracker::new(now_ms()),
+        energy: None,
+        energy_snapshot: None,
         store: Store::disabled(),
     }
 }

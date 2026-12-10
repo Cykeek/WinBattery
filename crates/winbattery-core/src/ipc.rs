@@ -5,6 +5,7 @@ use crate::bios::{BiosFeature, BiosInventory};
 use crate::charge::ChargeState;
 use crate::charging::ChargingReport;
 use crate::conflict::{ConflictResolution, ConflictState};
+use crate::energy::EnergyTelemetry;
 use crate::error_codes::DiagnosticCode;
 use crate::health::HealthTelemetry;
 use crate::history::DayBucket;
@@ -20,6 +21,9 @@ pub enum Request {
     Ping,
     GetStatus,
     GetDiagnostics,
+    SetTelemetryCollection {
+        enabled: bool,
+    },
     SetBand {
         stop: u8,
     },
@@ -46,6 +50,10 @@ pub enum Response {
     Pong,
     Status(StatusSnapshot),
     Diagnostics(DiagnosticsSnapshot),
+    TelemetryCollection {
+        state: TelemetryCollection,
+        error: Option<String>,
+    },
     Ok,
     Mutation(MutationOutcome),
     Exported {
@@ -104,7 +112,69 @@ pub struct StatusSnapshot {
     /// against measured discharge. Always an estimate, never measured energy.
     #[serde(default)]
     pub app_usage: AppUsage,
+    #[serde(default)]
+    pub energy: Option<EnergyTelemetry>,
+    #[serde(default)]
+    pub telemetry_collection: Option<TelemetryCollection>,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TelemetryCollection {
+    pub runtime: Option<String>,
+    pub startup: Option<String>,
+    pub measured_at_ms: u64,
+    pub error: Option<String>,
+}
+
+impl TelemetryCollection {
+    pub fn current(&self, now_ms: u64) -> bool {
+        self.error.is_none()
+            && self.runtime.is_some()
+            && self.startup.is_some()
+            && self.measured_at_ms > 0
+            && self.measured_at_ms <= now_ms
+            && now_ms - self.measured_at_ms <= 15_000
+    }
+
+    pub fn matches(&self, enabled: bool, now_ms: u64) -> bool {
+        self.current(now_ms)
+            && self.runtime.as_deref() == Some(if enabled { "Running" } else { "Stopped" })
+            && self.startup.as_deref() == Some(if enabled { "Automatic" } else { "Disabled" })
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_requires_fresh_complete_readback_not_just_startup_or_runtime() {
+        let mut state = TelemetryCollection {
+            runtime: Some("Running".into()),
+            startup: Some("Automatic".into()),
+            measured_at_ms: 100,
+            error: None,
+        };
+        assert!(state.matches(true, 100));
+        assert!(!state.matches(false, 100));
+        for runtime in ["Stopped", "Starting", "Stopping", "Paused", "Unknown"] {
+            state.runtime = Some(runtime.into());
+            assert!(!state.matches(true, 100));
+        }
+        state.runtime = Some("Stopped".into());
+        state.startup = Some("Disabled".into());
+        assert!(state.matches(false, 100));
+        assert!(!state.current(99));
+        assert!(!state.current(15_101));
+        state.error = Some("access denied".into());
+        assert!(!state.current(100));
+        state.error = None;
+        state.runtime = None;
+        assert!(!state.current(100));
+        let legacy: TelemetryCollection = Default::default();
+        assert!(!legacy.current(0));
+    }
 }
 
 impl StatusSnapshot {

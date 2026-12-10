@@ -24,12 +24,30 @@ pub async fn request(request: &Request) -> io::Result<Response> {
     }
     let response = request_once(request).await?;
     if is_mutation(request) {
-        require_completed_mutation(&response)?;
+        require_completed_mutation(&response, request)?;
     }
     Ok(response)
 }
 
-fn require_completed_mutation(response: &Response) -> io::Result<()> {
+fn require_completed_mutation(response: &Response, request: &Request) -> io::Result<()> {
+    if let Request::SetTelemetryCollection { enabled } = request {
+        return match response {
+            Response::TelemetryCollection { state, error: None }
+                if state.matches(*enabled, winbattery_core::now_ms()) =>
+            {
+                Ok(())
+            }
+            Response::TelemetryCollection { error, .. } => {
+                Err(io::Error::other(error.as_deref().unwrap_or(
+                    "DiagTrack change not confirmed by Windows read-back",
+                )))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DiagTrack response missing confirmed state",
+            )),
+        };
+    }
     match response {
         Response::Mutation(outcome) if outcome.completed => Ok(()),
         Response::Mutation(outcome) => Err(io::Error::other(format!(
@@ -76,6 +94,7 @@ fn is_mutation(request: &Request) -> bool {
     matches!(
         request,
         Request::SetBand { .. }
+            | Request::SetTelemetryCollection { .. }
             | Request::SetPolicy { .. }
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
@@ -197,12 +216,39 @@ mod tests {
 
     #[test]
     fn mutations_require_an_explicit_completed_outcome() {
-        assert!(require_completed_mutation(&Response::Ok).is_err());
+        let telemetry = Response::TelemetryCollection {
+            state: winbattery_core::ipc::TelemetryCollection {
+                runtime: Some("Running".into()),
+                startup: Some("Automatic".into()),
+                measured_at_ms: winbattery_core::now_ms(),
+                error: None,
+            },
+            error: None,
+        };
+        assert!(require_completed_mutation(&telemetry, &Request::ApplyOnce).is_err());
         assert!(
-            require_completed_mutation(&Response::Error {
-                code: None,
-                message: "injected rejection".into(),
-            })
+            require_completed_mutation(
+                &telemetry,
+                &Request::SetTelemetryCollection { enabled: true }
+            )
+            .is_ok()
+        );
+        assert!(
+            require_completed_mutation(
+                &telemetry,
+                &Request::SetTelemetryCollection { enabled: false }
+            )
+            .is_err()
+        );
+        assert!(require_completed_mutation(&Response::Ok, &Request::ApplyOnce).is_err());
+        assert!(
+            require_completed_mutation(
+                &Response::Error {
+                    code: None,
+                    message: "injected rejection".into(),
+                },
+                &Request::ApplyOnce
+            )
             .is_err()
         );
         let mut outcome = winbattery_core::ipc::MutationOutcome {
@@ -213,8 +259,13 @@ mod tests {
             read_back: winbattery_core::ipc::MutationStep::Unknown,
             message: "not verified".into(),
         };
-        assert!(require_completed_mutation(&Response::Mutation(outcome.clone())).is_err());
+        assert!(
+            require_completed_mutation(&Response::Mutation(outcome.clone()), &Request::ApplyOnce)
+                .is_err()
+        );
         outcome.completed = true;
-        assert!(require_completed_mutation(&Response::Mutation(outcome)).is_ok());
+        assert!(
+            require_completed_mutation(&Response::Mutation(outcome), &Request::ApplyOnce).is_ok()
+        );
     }
 }

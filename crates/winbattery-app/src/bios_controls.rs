@@ -9,10 +9,23 @@ use winbattery_core::policy::{BiosPolicy, EffectiveMode};
 
 use crate::{Palette, Startup, WinBattery, activate, card, next_tab, txt};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingEdit {
     id: String,
     expected_current: String,
     value: String,
+}
+
+fn edit_allowed(status: &StatusSnapshot, edit: &PendingEdit, busy: bool) -> bool {
+    status
+        .bios_controls
+        .iter()
+        .find(|control| control.id == edit.id)
+        .is_some_and(|control| {
+            control_block(status, control, busy).is_none()
+                && control.current == edit.expected_current
+                && control.possible.contains(&edit.value)
+        })
 }
 
 pub(crate) fn mutation_error(outcome: &MutationOutcome) -> Option<String> {
@@ -171,37 +184,42 @@ impl WinBattery {
         {
             return;
         }
-        self.bios_edit = Some(PendingEdit {
+        let body = format!(
+            "Change {} from {} to {}? Only the service writes the firmware.",
+            control.name, control.current, value
+        );
+        let edit = PendingEdit {
             id: id.into(),
             expected_current: control.current.clone(),
             value: value.into(),
-        });
+        };
+        self.sync_popup(
+            crate::notifications::Topic::Decision,
+            Some(body),
+            Some(crate::notifications::NoticeAction::ConfirmBios(edit)),
+        );
         cx.notify();
     }
 
-    fn confirm_bios_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.bios_edit.take() else {
-            return;
-        };
-        let valid = self
-            .status
+    pub(crate) fn bios_edit_allowed(&self, edit: &PendingEdit) -> bool {
+        self.status
             .as_ref()
             .filter(|_| self.startup == Startup::Ready)
-            .and_then(|status| {
-                status
-                    .bios_controls
-                    .iter()
-                    .find(|control| control.id == edit.id)
-                    .map(|control| {
-                        control_block(status, control, self.busy).is_none()
-                            && control.current == edit.expected_current
-                            && control.possible.contains(&edit.value)
-                    })
-            })
-            .unwrap_or(false);
-        if !valid {
+            .is_some_and(|status| edit_allowed(status, edit, self.busy))
+    }
+
+    pub(crate) fn confirm_bios_edit(&mut self, edit: PendingEdit, cx: &mut Context<Self>) {
+        if !self.bios_edit_allowed(&edit) {
             self.replies.action_error =
                 Some("Setting changed or is blocked. Refresh before editing.".into());
+            self.notifications.push(
+                "Change not sent".into(),
+                "Setting changed or is blocked. Refresh before editing.".into(),
+                None,
+                crate::notifications::Severity::Warning,
+                Some(crate::notifications::NoticeAction::Refresh),
+                std::time::Instant::now(),
+            );
             cx.notify();
             return;
         }
@@ -226,7 +244,6 @@ pub(crate) fn controls_card(
         .child(txt("BIOS settings", 14, p.text).font_weight(FontWeight::MEDIUM))
         .child(txt("Choices and recommendations come from the service. Changes require confirmation and firmware read-back.", 11, p.muted))
         .when_some(write_block(status), |this, reason| this.child(txt(reason, 11, p.warning)))
-        .when_some(status.inventory_error.clone(), |this, error| this.child(txt(format!("Inventory: {error}"), 11, p.danger)))
         .when(status.bios_controls.is_empty(), |this| this.child(txt("No BIOS settings available for editing.", 11, p.muted)));
     for control in &status.bios_controls {
         let blocked = control_block(status, control, app.busy);
@@ -295,55 +312,6 @@ pub(crate) fn controls_card(
                 )
             }));
         row = row.child(choices);
-        if let Some(edit) = app.bios_edit.as_ref().filter(|edit| edit.id == control.id) {
-            let changed = edit.expected_current != control.current;
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(txt(
-                        format!(
-                            "Change {} from {} to {}? Only the service writes the firmware.",
-                            control.name, edit.expected_current, edit.value
-                        ),
-                        12,
-                        p.warning,
-                    ))
-                    .when(changed, |this| {
-                        this.child(txt(
-                            "Current value changed. Cancel and choose again.",
-                            11,
-                            p.danger,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(control_button(
-                                format!("bios-cancel-{}", control.id),
-                                "Cancel".into(),
-                                app.busy,
-                                p,
-                                cx,
-                                |this, cx| {
-                                    this.bios_edit = None;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(control_button(
-                                format!("bios-confirm-{}", control.id),
-                                "Confirm change".into(),
-                                blocked.is_some() || changed,
-                                p,
-                                cx,
-                                |this, cx| this.confirm_bios_edit(cx),
-                            )),
-                    ),
-            );
-        }
         body = body.child(row);
     }
     card(p).child(body)
@@ -375,7 +343,7 @@ fn control_button(
         button
             .tab_index(next_tab())
             .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
+            .map(|button| crate::focus_ring(button, p))
             .hover(move |style| style.bg(rgba(p.surface_hover)))
             .active(move |style| style.bg(rgba(p.surface_hover))),
         cx,
@@ -468,6 +436,33 @@ mod tests {
         snapshot.provider_error = None;
         snapshot.effective = EffectiveMode::Monitor;
         assert!(restore_block(Some(&snapshot)).is_some());
+    }
+
+    #[test]
+    fn confirmation_rechecks_original_bios_value_choices_and_busy() {
+        let mut status = status();
+        status.bios_controls.push(BiosControl {
+            id: "battery-care".into(),
+            name: "Battery Care".into(),
+            current: "On".into(),
+            possible: vec!["On".into(), "Off".into()],
+            blocked_reason: None,
+            recommendation: None,
+        });
+        let edit = PendingEdit {
+            id: "battery-care".into(),
+            expected_current: "On".into(),
+            value: "Off".into(),
+        };
+        assert!(edit_allowed(&status, &edit, false));
+        assert!(!edit_allowed(&status, &edit, true));
+        status.bios_controls[0].current = "Off".into();
+        assert!(!edit_allowed(&status, &edit, false));
+        status.bios_controls[0].current = "On".into();
+        status.bios_controls[0].possible.pop();
+        assert!(!edit_allowed(&status, &edit, false));
+        status.bios_controls.clear();
+        assert!(!edit_allowed(&status, &edit, false));
     }
 
     #[test]

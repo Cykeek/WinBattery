@@ -321,6 +321,10 @@ fn request_summary(request: &Request) -> (&'static str, serde_json::Value) {
         Request::Ping => "ping",
         Request::GetStatus => "get_status",
         Request::GetDiagnostics => "get_diagnostics",
+        Request::SetTelemetryCollection { enabled } => {
+            fields.insert("enabled".into(), serde_json::json!(enabled));
+            "set_telemetry_collection"
+        }
         Request::SetBand { stop } => {
             fields.insert("stop".into(), serde_json::json!(stop));
             "set_band"
@@ -353,6 +357,10 @@ fn response_kind(response: &Response) -> (&'static str, Option<String>) {
         Response::Pong => ("pong", None),
         Response::Status(_) => ("status", None),
         Response::Diagnostics(_) => ("diagnostics", None),
+        Response::TelemetryCollection { error, .. } => (
+            "telemetry_collection",
+            error.as_ref().map(|_| "DiagTrack".into()),
+        ),
         Response::Ok => ("ok", None),
         Response::Mutation(outcome) => ("mutation", outcome.code.map(|code| format!("{code:?}"))),
         Response::Exported { .. } => ("exported", None),
@@ -364,6 +372,7 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
     let (reply, response) = oneshot::channel();
     let command = match request {
         Request::Ping => return Response::Pong,
+        Request::SetTelemetryCollection { enabled } => return crate::diagtrack::set(enabled).await,
         Request::GetStatus => Command::Status(reply),
         Request::GetDiagnostics => Command::Diagnostics(reply),
         Request::SetBand { stop } => Command::SetBand { stop, reply },
@@ -409,7 +418,18 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
     }
 
     match tokio::time::timeout(WORKER_REPLY_TIMEOUT, response).await {
-        Ok(Ok(response)) => response,
+        Ok(Ok(mut response)) => {
+            match &mut response {
+                Response::Status(status) => {
+                    status.telemetry_collection = Some(crate::diagtrack::read().await)
+                }
+                Response::Diagnostics(diagnostics) => {
+                    diagnostics.status.telemetry_collection = Some(crate::diagtrack::read().await)
+                }
+                _ => {}
+            }
+            response
+        }
         Err(_) => {
             crate::log::error("ipc.worker_timeout", "service worker response timed out");
             Response::Error {
@@ -438,6 +458,34 @@ mod tests {
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
     static TEST_PIPE_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn status_enrichment_reads_diagtrack_without_a_worker_mutation() {
+        let (commands, receive) = mpsc::sync_channel(1);
+        let status: winbattery_core::ipc::StatusSnapshot = serde_json::from_value(serde_json::json!({
+            "protocol_version": winbattery_core::ipc::PROTOCOL_VERSION, "service_version": "test", "provider": null,
+            "state": null, "band_stop": 80, "band_resume": 75, "policy": "always",
+            "effective": "monitor", "conflict": {"state": "clear"}, "bios_features": [],
+            "last_error": null, "updated_at_ms": 0
+        })).unwrap();
+        assert!(status.telemetry_collection.is_none());
+        let worker = std::thread::spawn(move || {
+            let Command::Status(reply) = receive.recv().unwrap() else {
+                panic!()
+            };
+            reply.send(Response::Status(status)).unwrap();
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        });
+        let Response::Status(status) = dispatch(Request::GetStatus, &commands).await else {
+            panic!()
+        };
+        assert!(status.telemetry_collection.is_some());
+        drop(commands);
+        worker.join().unwrap();
+    }
 
     fn test_pipe_name() -> String {
         let id = TEST_PIPE_ID.fetch_add(1, Ordering::Relaxed);

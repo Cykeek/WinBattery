@@ -18,6 +18,7 @@ mod notifications;
 mod prefs;
 mod reply_order;
 mod single;
+mod telemetry_collection;
 mod tray;
 mod tray_icon;
 mod window_controls;
@@ -38,7 +39,7 @@ use gpui::{
 };
 use prefs::{ExitBehavior, UiScale};
 use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
-use winbattery_core::conflict::{ConflictResolution, ConflictState, DegradedReason};
+use winbattery_core::conflict::{ConflictResolution, ConflictState};
 use winbattery_core::devlog::Level;
 use winbattery_core::error_codes::{DiagnosticCode as Code, DiagnosticError};
 use winbattery_core::ipc::{MutationOutcome, RecordState, Request, Response, StatusSnapshot};
@@ -65,6 +66,7 @@ struct Palette {
     success: u32,
     warning: u32,
     danger: u32,
+    focus_ring: Option<u32>,
 }
 
 fn palette(dark: bool) -> Palette {
@@ -93,6 +95,7 @@ fn palette(dark: bool) -> Palette {
             success: 0x6CCB5FFF,
             warning: 0xFCE100FF,
             danger: 0xFF99A4FF,
+            focus_ring: None,
         }
     } else {
         Palette {
@@ -108,6 +111,7 @@ fn palette(dark: bool) -> Palette {
             success: 0x0F7B0FFF,
             warning: 0x9D5D00FF,
             danger: 0xC42B1CFF,
+            focus_ring: None,
         }
     }
 }
@@ -147,30 +151,21 @@ struct WinBattery {
     page: Page,
     status: Option<StatusSnapshot>,
     error: Option<DiagnosticError>,
-    notice: Option<String>,
     replies: reply_order::ReplyOrder,
     mutation: Option<MutationOutcome>,
-    bios_edit: Option<bios_controls::PendingEdit>,
     /// True while a request is in flight; controls are disabled meanwhile so a
     /// slow service cannot queue up work behind a repeated click.
     busy: bool,
     /// How far the service lifecycle got before the window opened.
     startup: Startup,
     service_started_at: Option<SystemTime>,
-    /// A restore asks once: the confirm strip replaces the button until the
-    /// owner either commits or cancels.
-    confirm_restore: bool,
-    /// A limit that would leave the pack stranded above it asks once, for the
-    /// same reason: the move is legal but its effect is not the one the pre-set
-    /// implies, so the owner confirms it with the consequence in view.
-    confirm_stop: Option<u8>,
     /// What the title-bar close button does; persisted in %LOCALAPPDATA%.
     preferences: prefs::AppPrefs,
-    preferences_error: Option<String>,
     /// The window holds this while no control does: it is where Tab starts from,
     /// so the keyboard can reach the page without a preceding click.
     focus: FocusHandle,
     focus_seeded: bool,
+    keyboard_focus: bool,
     /// The hovered point on the rate line, as a normalized x inside its plot.
     /// `None` means no pill: the value is a measurement, not a permanent badge.
     rate_hover: Option<f32>,
@@ -204,24 +199,15 @@ impl WinBattery {
             page,
             status: None,
             error: None,
-            notice: None,
             replies: reply_order::ReplyOrder::default(),
             mutation: None,
-            bios_edit: None,
             busy: true,
             startup: Startup::Starting,
             service_started_at: None,
-            // Capture-only seam: the confirm strip only exists after a click,
-            // and a screenshot must not depend on synthesising one.
-            confirm_restore: std::env::var("BG_CONFIRM_RESTORE").is_ok(),
-            // Capture-only seam: the strand strip is the same kind of state.
-            confirm_stop: std::env::var("BG_CONFIRM_STOP")
-                .ok()
-                .and_then(|value| value.trim().parse().ok()),
             preferences: prefs::load(),
-            preferences_error: None,
             focus: cx.focus_handle(),
             focus_seeded: false,
+            keyboard_focus: false,
             rate_hover: None,
             graph_hover: None,
             scroll: ScrollHandle::new(),
@@ -322,7 +308,9 @@ impl WinBattery {
         if let Some(hwnd) = native_hwnd(window)
             && let Err(error) = window_controls::install(hwnd, app.preferences.ui_scale)
         {
-            app.preferences_error = Some(format!("Interface scale could not be applied: {error}"));
+            app.preference_notice(Some(format!(
+                "Interface scale could not be applied: {error}"
+            )));
             crate::log::warn(
                 "app.ui_scale_failed",
                 "window adapter could not be installed",
@@ -336,6 +324,16 @@ impl WinBattery {
                 _ => ExitBehavior::Tray,
             };
             app.set_exit_behavior(behavior, cx);
+        }
+        if client::private_capture() {
+            if let Ok(stop) = std::env::var("BG_CONFIRM_STOP")
+                .unwrap_or_default()
+                .parse::<u8>()
+            {
+                app.limit_confirmation(stop);
+            } else if std::env::var("BG_CONFIRM_RESTORE").is_ok() {
+                app.restore_confirmation();
+            }
         }
         app.ensure_service(cx);
         app.refresh(cx);
@@ -442,6 +440,11 @@ impl WinBattery {
             self.rate_hover = None;
         }
         let online = self.status.is_some();
+        if let Some(status) = &self.status {
+            for (topic, body, action) in notifications::status_conditions(status) {
+                self.sync_popup(topic, body, action);
+            }
+        }
         if online != was_online && self.startup == Startup::Ready {
             let detail = if online {
                 None
@@ -501,6 +504,10 @@ impl WinBattery {
         result: Result<Response, DiagnosticError>,
         request: &Request,
     ) {
+        if matches!(request, Request::SetTelemetryCollection { .. }) {
+            self.apply_telemetry_action(epoch, result, request);
+            return;
+        }
         let mutating = client::is_mutation(request);
         let mut severity = notifications::Severity::Success;
         let mut detail = None;
@@ -540,7 +547,7 @@ impl WinBattery {
                 Some(error)
             }
             Ok(Response::Exported { path }) if matches!(request, Request::ExportDiagnostics) => {
-                self.notice = Some(format!("Diagnostics exported to {path}"));
+                detail = Some(format!("Diagnostics exported to {path}"));
                 severity = notifications::Severity::Info;
                 None
             }
@@ -671,7 +678,6 @@ impl WinBattery {
             "app.action_dispatched",
             format!("request {} dispatched", client::request_name(&request)),
         );
-        self.notice = None;
         self.busy = true;
         cx.notify();
 
@@ -745,7 +751,8 @@ impl WinBattery {
     }
 
     fn set_band(&mut self, stop: u8, cx: &mut Context<Self>) {
-        if self.startup != Startup::Ready
+        if winbattery_core::band::ChargeBand::new(stop, 5).is_err()
+            || self.startup != Startup::Ready
             || !band_change_allowed(self.status.as_ref(), self.busy, winbattery_core::now_ms())
         {
             return;
@@ -758,6 +765,11 @@ impl WinBattery {
     /// That is worth one confirmation, because the pre-set reads as "settle at
     /// 80" and the pack will do no such thing.
     fn request_stop(&mut self, stop: u8, cx: &mut Context<Self>) {
+        if self.startup != Startup::Ready
+            || !band_change_allowed(self.status.as_ref(), self.busy, winbattery_core::now_ms())
+        {
+            return;
+        }
         let status = self.status.as_ref();
         let percent = status
             .and_then(|status| status.state.as_ref())
@@ -766,19 +778,22 @@ impl WinBattery {
         let current = status.map(|status| status.band_stop);
         match percent {
             Some(percent) if percent > stop && current != Some(stop) => {
-                self.confirm_stop = Some(stop);
-                self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                self.limit_confirmation(stop);
                 cx.notify();
             }
-            _ => self.set_band(stop, cx),
+            _ => {
+                self.sync_popup(notifications::Topic::Decision, None, None);
+                self.set_band(stop, cx);
+            }
         }
     }
 
-    /// The confirmed half of `request_stop`: the owner saw the consequence.
-    fn confirm_stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(stop) = self.confirm_stop.take() {
-            self.set_band(stop, cx);
-        }
+    fn limit_confirmation(&mut self, stop: u8) {
+        self.sync_popup(notifications::Topic::Decision, Some(format!("Set the limit to {stop}%? The pack rests at its current level until it drains below {}% on battery.", stop.saturating_sub(5))), Some(notifications::NoticeAction::SetLimit(stop)));
+    }
+
+    fn restore_confirmation(&mut self) {
+        self.sync_popup(notifications::Topic::Decision, Some("Return charge control to HP firmware? Only the service writes the firmware and confirms the result.".into()), Some(notifications::NoticeAction::Restore));
     }
 
     fn set_policy(&mut self, policy: BiosPolicy, cx: &mut Context<Self>) {
@@ -815,17 +830,32 @@ impl WinBattery {
     }
 
     fn export(&mut self, cx: &mut Context<Self>) {
-        self.notice = None;
         self.dispatch(Request::ExportDiagnostics, cx, false);
+    }
+
+    fn preference_notice(&mut self, error: Option<String>) {
+        let failed = error.is_some();
+        self.notifications.push(
+            "App preferences".into(),
+            error.unwrap_or_else(|| "App preferences saved.".into()),
+            None,
+            if failed {
+                notifications::Severity::Warning
+            } else {
+                notifications::Severity::Success
+            },
+            Some(notifications::NoticeAction::Acknowledge),
+            Instant::now(),
+        );
     }
 
     fn set_exit_behavior(&mut self, behavior: ExitBehavior, cx: &mut Context<Self>) {
         self.preferences.exit_behavior = behavior;
         let saved = prefs::save(&self.preferences);
-        self.preferences_error = (!saved).then(|| {
+        self.preference_notice((!saved).then(|| {
             "App preferences could not be saved. This change applies only until the app closes."
                 .to_string()
-        });
+        }));
         crate::log::detailed(
             if saved { Level::Info } else { Level::Warn },
             "app.exit_behavior",
@@ -846,17 +876,19 @@ impl WinBattery {
                 window_controls::request_scale(hwnd, scale).map_err(|error| error.to_string())
             });
         if let Err(error) = applied {
-            self.preferences_error = Some(format!("Interface scale could not be applied: {error}"));
+            self.preference_notice(Some(format!(
+                "Interface scale could not be applied: {error}"
+            )));
             crate::log::warn("app.ui_scale_failed", "interface scale request failed");
             cx.notify();
             return;
         }
         self.preferences.ui_scale = scale;
         let saved = prefs::save(&self.preferences);
-        self.preferences_error = (!saved).then(|| {
+        self.preference_notice((!saved).then(|| {
             "App preferences could not be saved. This change applies only until the app closes."
                 .to_string()
-        });
+        }));
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         crate::log::detailed(
             Level::Info,
@@ -1175,38 +1207,8 @@ impl WinBattery {
                 .child(self.offline(p, cx));
         };
 
-        let has_notices = home_has_condition_alerts(status, self.confirm_stop.is_some());
         let mut metrics = Metrics::new(m.sidebar + m.content + m.gutter * 2.0, m.height);
-        let mut content = div().flex().flex_col().gap(px(m.gap)).w_full();
-        if m.stacked && has_notices {
-            content = content.child(self.home_notices(status, p, cx));
-        } else if has_notices {
-            let tab = TAB_STOP.load(Ordering::Relaxed);
-            let height = measured_height(self.home_notices(status, p, cx), m.content, window, cx);
-            TAB_STOP.store(tab, Ordering::Relaxed);
-            let budget = (m.height - m.gutter * 2.0 - 220.0 * 2.0 - m.gap * 2.0).max(0.0);
-            let height = height.min(budget);
-            metrics = Metrics::grid(
-                m.sidebar + m.content + m.gutter * 2.0,
-                m.height - height - m.gap,
-            );
-            content = content.child(
-                div()
-                    .relative()
-                    .h(px(height))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("home-notices")
-                            .w_full()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .child(self.home_notices(status, p, cx)),
-                    )
-                    .children(scroll_thumb(&self.scroll, p)),
-            );
-        }
+        let content = div().flex().flex_col().gap(px(m.gap)).w_full();
         let m = &mut metrics;
         let footer_height = measured_height(
             card_footer("Charging Speed", p, m),
@@ -1269,30 +1271,6 @@ impl WinBattery {
             )
     }
 
-    fn home_notices(&self, status: &StatusSnapshot, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut content = div().flex().flex_col().gap(px(6.0)).w_full();
-        if let Some(value) = self.confirm_stop {
-            content = content.child(card(p).p(px(10.0)).child(
-                div().flex().flex_col().gap_2()
-                    .child(txt(format!("Set the limit to {value}%? The pack rests at its current level until it drains below {}% on battery.", value.saturating_sub(5)), 12, p.warning))
-                    .child(div().flex().gap_2()
-                        .child(secondary_button("Cancel", p, cx, self.busy, |this, cx| { this.confirm_stop = None; cx.notify(); }))
-                        .child(primary_button("Set limit", p, cx, !band_change_allowed(Some(status), self.busy, winbattery_core::now_ms()), |this, cx| this.confirm_stop(cx))))
-            ));
-        }
-        if let Some(banner) = conflict_banner(status, self.busy, p, cx) {
-            content = content.child(banner);
-        }
-        content.when(status.record.incident_at_ms > 0, |this| {
-            this.child(condition_alert("History changed", "The saved record was changed outside WinBattery. The old file was kept aside; only days after that change are shown.", p.warning, p)
-                .child(div().flex().child(secondary_button("Review in Settings", p, cx, false, |this, cx| {
-                    this.page = Page::Settings;
-                    this.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-                    cx.notify();
-                }))))
-        })
-    }
-
     /// The one card that must never be optimistic: it names the state the app
     /// actually reached, and the reason when that state is a failure.
     fn offline(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1349,6 +1327,7 @@ impl WinBattery {
 
     fn settings(&self, m: &Metrics, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut cards: Vec<Div> = Vec::new();
+        cards.push(telemetry_collection::settings_card(self, p, cx));
 
         cards.push(card(p).child(div().flex().flex_col().gap_3()
             .child(txt("Interface scale", 14, p.text).font_weight(FontWeight::MEDIUM))
@@ -1360,7 +1339,7 @@ impl WinBattery {
                     .tab_index(next_tab()).px(px(12.0)).py(px(6.0)).rounded(px(6.0)).border_1()
                     .border_color(rgba(if selected {p.accent} else {p.border}))
                     .text_size(px(12.0)).font_weight(FontWeight::MEDIUM).cursor_pointer()
-                    .focus(move |style| style.border_color(rgba(p.text)))
+                    .map(|button| focus_ring(button, p))
                     .active(|style| style.opacity(0.75))
                     .when(selected, |this| this.bg(rgba(p.accent)).text_color(rgba(p.accent_text)))
                     .when(!selected, |this| this.bg(rgba(p.surface)).text_color(rgba(p.text)).hover(move |style| style.bg(rgba(p.surface_hover))))
@@ -1369,8 +1348,7 @@ impl WinBattery {
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                         if activation_key(&event.keystroke.key) { choose(this,window,cx); }
                     }))
-            })))
-            .when_some(self.preferences_error.clone(), |this,error| this.child(txt(error,11,p.danger)))));
+            })))));
 
         let service_state = match &self.startup {
             Startup::Starting => "Starting",
@@ -1459,19 +1437,6 @@ impl WinBattery {
                         ))
                         .when_some(status.last_error.clone(), |this, error| {
                             this.child(status_row("Last error", error, p))
-                        })
-                        .when_some(bios_controls::pending_write_reason(status), |this, reason| {
-                            this.child(txt(reason, 11, p.danger))
-                        })
-                        .when(bios_controls::retry_available(status), |this| {
-                            this.child(txt(
-                                "Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.",
-                                11,
-                                p.warning,
-                            ))
-                            .child(secondary_button("Retry pending writes", p, cx, self.busy, |this, cx| {
-                                this.retry_firmware(cx)
-                            }))
                         }),
                 ),
             );
@@ -1571,55 +1536,19 @@ impl WinBattery {
                                 self.busy,
                                 |this, cx| this.export(cx),
                             ))
-                            .when(!self.confirm_restore, |this| {
-                                this.child(secondary_button(
-                                    "Restore firmware auto",
-                                    p,
-                                    cx,
-                                    restore_disabled,
-                                    |this, cx| {
-                                        this.confirm_restore = true;
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                    )
-                    // A write that hands control back to the firmware is not a
-                    // one-click action: confirm, then commit.
-                    .when(self.confirm_restore, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(txt("Return charge control to HP firmware?", 11, p.danger))
-                                .child(secondary_button("Cancel", p, cx, self.busy, |this, cx| {
-                                    this.confirm_restore = false;
+                            .child(secondary_button(
+                                "Restore firmware auto",
+                                p,
+                                cx,
+                                restore_disabled,
+                                |this, cx| {
+                                    this.restore_confirmation();
                                     cx.notify();
-                                }))
-                                .child(danger_button(
-                                    "Restore",
-                                    p,
-                                    cx,
-                                    restore_disabled,
-                                    |this, cx| {
-                                        this.confirm_restore = false;
-                                        this.restore(cx);
-                                    },
-                                )),
-                        )
-                    })
+                                },
+                            )),
+                    )
                     .when_some(restore_block, |this, reason| {
                         this.child(txt(reason, 11, p.muted))
-                    })
-                    .when_some(self.notice.clone(), |this, notice| {
-                        this.child(txt(notice, 11, p.success))
-                    })
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(txt(error.to_string(), 11, p.danger))
-                    })
-                    .when_some(self.replies.action_error.clone(), |this, error| {
-                        this.child(txt(error, 11, p.danger))
                     }),
             ),
         );
@@ -1707,7 +1636,8 @@ impl Render for WinBattery {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        let p = palette(dark);
+        let mut p = palette(dark);
+        p.focus_ring = self.keyboard_focus.then_some(p.text);
         let page = self.page;
 
         // The client rect is the authority. The cached viewport is only as
@@ -1744,7 +1674,25 @@ impl Render for WinBattery {
             .h(px(root_h))
             .relative()
             .flex()
+            .child({
+                let entity = cx.entity();
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        hide_focus_on_pointer::<gpui::MouseDownEvent>(window, entity.clone());
+                        hide_focus_on_pointer::<gpui::MouseMoveEvent>(window, entity.clone());
+                        hide_focus_on_pointer::<gpui::ScrollWheelEvent>(window, entity);
+                    },
+                )
+                .absolute()
+            })
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
+                if !this.keyboard_focus {
+                    this.keyboard_focus = true;
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "tab" => {
@@ -1758,10 +1706,6 @@ impl Render for WinBattery {
                         if entering && this.notification_focus.contains_focused(window, cx) {
                             this.notification_return_focus = previous;
                         }
-                    }
-                    "escape" if this.bios_edit.is_some() => {
-                        this.bios_edit = None;
-                        cx.notify();
                     }
                     "f8" if !this.notifications.items().is_empty() => {
                         if !this.notification_focus.contains_focused(window, cx) {
@@ -1874,6 +1818,26 @@ fn activation_key(key: &str) -> bool {
 /// click is not reachable without one.
 /// What a control does when it is pressed, by pointer or by key.
 type Action = Rc<dyn Fn(&mut WinBattery, &mut Context<WinBattery>)>;
+
+fn hide_focus_on_pointer<E: gpui::MouseEvent>(
+    window: &mut Window,
+    entity: gpui::Entity<WinBattery>,
+) {
+    window.on_mouse_event(move |_: &E, phase, _, cx| {
+        if phase == gpui::DispatchPhase::Capture && entity.read(cx).keyboard_focus {
+            entity.update(cx, |this, cx| {
+                this.keyboard_focus = false;
+                cx.notify();
+            });
+        }
+    });
+}
+
+fn focus_ring(button: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    button.when_some(p.focus_ring, |button, color| {
+        button.focus(move |style| style.border_color(rgba(color)))
+    })
+}
 
 fn activate(button: Stateful<Div>, cx: &mut Context<WinBattery>, action: Action) -> Stateful<Div> {
     let on_click = action.clone();
@@ -2333,7 +2297,7 @@ fn asset_nav_item(
         .border_1()
         .border_color(rgba(if active { p.border } else { 0x00000000 }))
         .cursor_pointer()
-        .focus(move |style| style.border_color(rgba(p.text)))
+        .map(|button| focus_ring(button, p))
         .active(move |style| style.bg(rgba(p.border)))
         .when(active, |this| {
             this.bg(rgba(selected)).text_color(rgba(p.text))
@@ -2879,7 +2843,7 @@ fn home_preset(
     activate(
         button
             .cursor_pointer()
-            .focus(move |s| s.border_color(rgba(p.text)))
+            .map(|button| focus_ring(button, p))
             .hover(move |s| {
                 s.bg(rgba(if selected {
                     lighten(accent, 0.1)
@@ -3681,15 +3645,6 @@ fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<W
     )
 }
 
-fn home_has_condition_alerts(status: &StatusSnapshot, confirming: bool) -> bool {
-    confirming
-        || matches!(
-            status.conflict,
-            ConflictState::Degraded { .. } | ConflictState::OverrideSuspected { .. }
-        )
-        || status.record.incident_at_ms > 0
-}
-
 fn mutation_feedback(outcome: &MutationOutcome) -> (&'static str, notifications::Severity, String) {
     use winbattery_core::ipc::MutationStep;
     let name = |step| match step {
@@ -3746,72 +3701,6 @@ fn mutation_confirmed(outcome: &MutationOutcome, request: &Request) -> bool {
     }
 }
 
-fn condition_alert(title: &str, body: &str, color: u32, p: Palette) -> Div {
-    div()
-        .w_full()
-        .bg(rgba(p.surface))
-        .border_1()
-        .border_color(rgba(p.border))
-        .rounded(px(12.0))
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(txt("!", 13, color).font_weight(FontWeight::MEDIUM))
-                .child(txt(title.to_owned(), 13, p.text).font_weight(FontWeight::MEDIUM)),
-        )
-        .child(txt(body.to_owned(), 12, p.muted))
-}
-
-fn conflict_banner(
-    status: &StatusSnapshot,
-    busy: bool,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-) -> Option<Div> {
-    match &status.conflict {
-        ConflictState::Degraded { reason, .. } => {
-            let (title, body) = match reason {
-                DegradedReason::WriteRejected => (
-                    "Firmware ignored the change",
-                    "The last write did not stick. WinBattery has stopped enforcing.",
-                ),
-                DegradedReason::BiosOverride => (
-                    "Firmware is overriding the limit",
-                    "Charging rose past your limit. WinBattery has paused.",
-                ),
-            };
-            Some(
-                condition_alert(title, body, p.danger, p).child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(primary_button("Use BIOS", p, cx, busy, |this, cx| {
-                            this.resolve(ConflictResolution::UseBios, cx)
-                        }))
-                        .child(secondary_button("Retry", p, cx, busy, |this, cx| {
-                            this.resolve(ConflictResolution::Retry, cx)
-                        })),
-                ),
-            )
-        }
-        ConflictState::OverrideSuspected { percent, .. } => Some(condition_alert(
-            "Charging above the limit",
-            &format!(
-                "Battery is at {percent}% while inhibit is active. Watching for firmware interference."
-            ),
-            p.warning,
-            p,
-        )),
-        _ => None,
-    }
-}
-
 fn page_title(title: &'static str, subtitle: &'static str, p: Palette) -> Div {
     div()
         .flex()
@@ -3860,45 +3749,6 @@ fn status_row(label: impl Into<SharedString>, value: String, p: Palette) -> Div 
         .child(txt(value, 11, p.text))
 }
 
-/// The one button that changes firmware ownership: red, never primary until
-/// the owner has already been asked.
-fn danger_button(
-    label: &'static str,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-    disabled: bool,
-    action: impl Fn(&mut WinBattery, &mut Context<WinBattery>) + 'static,
-) -> Stateful<Div> {
-    let button = div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "danger-{label}"
-        ))))
-        .tab_index(next_tab())
-        .px(px(13.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgba(0x00000000))
-        .bg(rgba(p.danger))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(label);
-
-    if disabled {
-        return button.text_color(rgba(p.muted)).opacity(0.6);
-    }
-
-    activate(
-        button
-            .text_color(rgba(0xFFFFFFFF))
-            .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
-            .hover(move |style| style.opacity(0.9)),
-        cx,
-        Rc::new(action),
-    )
-}
-
 fn primary_button(
     label: &'static str,
     p: Palette,
@@ -3934,7 +3784,7 @@ fn primary_button(
             .bg(rgba(p.accent))
             .text_color(rgba(p.accent_text))
             .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
+            .map(|button| focus_ring(button, p))
             .hover(move |style| style.bg(rgba(p.accent_hover))),
         cx,
         Rc::new(action),
@@ -3971,7 +3821,7 @@ fn secondary_button(
         button
             .text_color(rgba(p.text))
             .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
+            .map(|button| focus_ring(button, p))
             .hover(move |style| style.bg(rgba(p.surface_hover))),
         cx,
         Rc::new(action),
@@ -4014,7 +3864,7 @@ fn policy_button(
     activate(
         button
             .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
+            .map(|button| focus_ring(button, p))
             .when(selected, |this| {
                 this.bg(rgba(p.accent)).text_color(rgba(p.accent_text))
             })
@@ -4051,7 +3901,7 @@ fn exit_button(
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
-            .focus(move |style| style.border_color(rgba(p.text)))
+            .map(|button| focus_ring(button, p))
             .when(selected, |this| {
                 this.bg(rgba(p.accent)).text_color(rgba(p.accent_text))
             })
@@ -4501,12 +4351,19 @@ mod palette_tests {
     }
 
     #[test]
-    fn transient_outcomes_do_not_reserve_home_card_height() {
+    fn history_incident_routes_to_actionable_popup() {
         let mut status = home_snapshot();
-        assert!(!super::home_has_condition_alerts(&status, false));
-        assert!(super::home_has_condition_alerts(&status, true));
+        let history = |status: &super::StatusSnapshot| {
+            super::notifications::status_conditions(status)
+                .into_iter()
+                .find(|(topic, _, _)| *topic == super::notifications::Topic::History)
+                .unwrap()
+        };
+        assert!(history(&status).1.is_none());
         status.record.incident_at_ms = 1;
-        assert!(super::home_has_condition_alerts(&status, false));
+        let (_, body, action) = history(&status);
+        assert!(body.unwrap().contains("History changed"));
+        assert_eq!(action, Some(super::notifications::NoticeAction::Settings));
     }
 
     #[test]

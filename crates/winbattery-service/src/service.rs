@@ -23,6 +23,7 @@ use winbattery_core::rate::RateRing;
 use winbattery_core::ticker::Ticker;
 
 use crate::appusage::AppUsageTracker;
+use crate::energy::Sampler as EnergySampler;
 use crate::engine::Engine;
 use crate::provider::Provider;
 use crate::record::Store;
@@ -147,6 +148,8 @@ pub struct Worker<P = Provider> {
     rate_last_at_ms: Option<u64>,
     /// Estimated per-app usage: measured CPU time attributed to measured drain.
     app_usage: AppUsageTracker,
+    energy: Option<EnergySampler>,
+    energy_snapshot: Option<winbattery_core::energy::EnergyTelemetry>,
     /// The daily record and the seal that vouches for it.
     store: Store,
 }
@@ -253,6 +256,8 @@ impl<P: ChargeControl> Worker<P> {
             rates: RateRing::new(),
             rate_last_at_ms,
             app_usage: AppUsageTracker::new(now_ms()),
+            energy: EnergySampler::spawn(),
+            energy_snapshot: None,
             store,
         };
         worker.observe(now_ms());
@@ -289,6 +294,9 @@ impl<P: ChargeControl> Worker<P> {
             .and_then(|health| health.full_charge_capacity_mwh);
         self.app_usage
             .sample(now_ms(), self.last_state.as_ref(), capacity);
+        if let Some(reader) = &mut self.energy {
+            self.energy_snapshot = reader.poll(now_ms());
+        }
         if result.is_ok() {
             self.refresh_health(now_ms());
         } else {
@@ -869,6 +877,17 @@ impl<P: ChargeControl> Worker<P> {
                 .clone()
                 .filter(|health| health.is_current(now_ms())),
             app_usage: self.app_usage.snapshot(now_ms()),
+            telemetry_collection: None,
+            energy: self
+                .energy_snapshot
+                .as_ref()
+                .filter(|energy| {
+                    let now = now_ms();
+                    energy.valid()
+                        && energy.measured_at_ms <= now
+                        && now - energy.measured_at_ms <= 15_000
+                })
+                .cloned(),
             // The moment the pack was read, not the moment this reply was
             // built: a snapshot that stamps itself with the reply time hides a
             // worker that stopped reading, which is what the owner saw.
