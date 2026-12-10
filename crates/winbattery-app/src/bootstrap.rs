@@ -694,14 +694,17 @@ fn registration_args(exe: &Path, staged: &Path, can_manage: bool) -> Result<Vec<
 /// SCM points at changed underneath a running service.
 fn restart_service() -> Result<(), String> {
     let _ = sc(&["stop", SERVICE_NAME]);
-    let stopped = Instant::now() + Duration::from_secs(15);
-    while service_running() {
-        if Instant::now() >= stopped {
-            let message = "The service did not stop for this update.".to_string();
-            crate::log::warn("bootstrap.restart_stop_timeout", message.clone());
-            return Err(message);
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    if let Err(message) = wait_for_service_stop(
+        || {
+            sc(&["query", SERVICE_NAME])
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| classify_service_state(&sc_text(&output)))
+        },
+        Duration::from_secs(15),
+    ) {
+        crate::log::warn("bootstrap.restart_stop_timeout", message.clone());
+        return Err(message);
     }
     if let Err(error) = start_service() {
         crate::log::error(
@@ -714,6 +717,20 @@ fn restart_service() -> Result<(), String> {
         let message = "The updated service started but did not answer.".to_string();
         crate::log::error("bootstrap.restart_unresponsive", message.clone());
         return Err(message);
+    }
+    Ok(())
+}
+
+fn wait_for_service_stop(
+    mut query: impl FnMut() -> Option<ServiceState>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while query() != Some(ServiceState::Stopped) {
+        if Instant::now() >= deadline {
+            return Err("The service did not stop for this update.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
 }
@@ -971,6 +988,42 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn restart_waits_through_pending_and_unknown_until_explicitly_stopped() {
+        let states = [
+            "STATE : 4 RUNNING",
+            "STATE : 3 STOP_PENDING",
+            "[SC] QueryServiceStatus FAILED 5",
+            "STATE : 1 STOPPED",
+        ];
+        let mut queries = 0;
+        wait_for_service_stop(
+            || {
+                let state = classify_service_state(states[queries]);
+                queries += 1;
+                state
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(queries, states.len(), "restart completed before STOPPED");
+    }
+
+    #[test]
+    fn restart_refuses_unknown_or_pending_state_at_deadline() {
+        for state in [
+            "STATE : 4 RUNNING",
+            "STATE : 3 STOP_PENDING",
+            "[SC] QueryServiceStatus FAILED 5",
+        ] {
+            assert!(
+                wait_for_service_stop(|| classify_service_state(state), Duration::ZERO).is_err(),
+                "restart accepted unresolved state: {state}"
+            );
+        }
+        assert!(wait_for_service_stop(|| Some(ServiceState::Stopped), Duration::ZERO).is_ok());
     }
 
     #[test]
