@@ -15,6 +15,21 @@ pub struct Capabilities {
     pub quirks: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportState {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ChargeSupport {
+    pub state: SupportState,
+    pub reported_at_ms: u64,
+}
+
 /// The firmware boundary. Implementations are not required to be `Send`:
 /// COM objects must stay on the thread that created them.
 pub trait ChargeControl {
@@ -49,6 +64,8 @@ pub enum BiosWriteError {
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    #[error("device is not supported by WinBattery: {0}")]
+    Unsupported(String),
     #[error("firmware provider is unavailable: {0}")]
     Unavailable(String),
     #[error("firmware read failed: {0}")]

@@ -116,6 +116,7 @@ pub struct Worker<P = Provider> {
     provider: P,
     engine: Engine,
     capabilities: Capabilities,
+    support: winbattery_core::provider::SupportState,
     inventory: Option<winbattery_core::bios::BiosInventory>,
     inventory_at_ms: u64,
     last_state: Option<ChargeState>,
@@ -175,7 +176,16 @@ impl<P: ChargeControl> Worker<P> {
         save_settings: fn(&Settings) -> std::io::Result<()>,
         store: Store,
     ) -> Result<Self> {
-        let (capabilities, provider_error) = match provider.probe() {
+        use winbattery_core::provider::SupportState;
+        let probe = provider.probe();
+        let support = match &probe {
+            Ok(capabilities) if capabilities.supports_auto && capabilities.supports_inhibit => {
+                SupportState::Supported
+            }
+            Ok(_) | Err(ProviderError::Unsupported(_)) => SupportState::Unsupported,
+            Err(_) => SupportState::Unknown,
+        };
+        let (capabilities, provider_error) = match probe {
             Ok(capabilities) => {
                 let error = (!capabilities.supports_auto || !capabilities.supports_inhibit)
                     .then(|| capabilities.quirks.join("; "));
@@ -228,6 +238,7 @@ impl<P: ChargeControl> Worker<P> {
             provider,
             engine,
             capabilities,
+            support,
             inventory,
             inventory_at_ms: now_ms(),
             last_error_code,
@@ -830,6 +841,10 @@ impl<P: ChargeControl> Worker<P> {
 
     pub fn status(&self) -> StatusSnapshot {
         let mut status = StatusSnapshot {
+            charge_support: winbattery_core::provider::ChargeSupport {
+                state: self.support,
+                reported_at_ms: now_ms(),
+            },
             protocol_version: PROTOCOL_VERSION,
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             provider: (self.capabilities.supports_auto && self.capabilities.supports_inhibit)
@@ -1132,7 +1147,9 @@ impl<P: ChargeControl> Worker<P> {
         {
             Err(BiosWriteError::NotSubmitted(error)) => {
                 let code = match error {
-                    ProviderError::Unavailable(_) => Code::ProviderUnavailable,
+                    ProviderError::Unavailable(_) | ProviderError::Unsupported(_) => {
+                        Code::ProviderUnavailable
+                    }
                     ProviderError::Inventory(_) => Code::BiosInventory,
                     ProviderError::Protocol(_) => Code::FirmwareProtocol,
                     ProviderError::Read(_) => Code::FirmwareRead,
@@ -1506,7 +1523,9 @@ fn diagnostic_code(error: &anyhow::Error) -> Code {
         return context.unwrap();
     }
     match error.downcast_ref::<ProviderError>() {
-        Some(ProviderError::Unavailable(_)) => Code::ProviderUnavailable,
+        Some(ProviderError::Unavailable(_) | ProviderError::Unsupported(_)) => {
+            Code::ProviderUnavailable
+        }
         Some(ProviderError::Read(_)) => Code::FirmwareRead,
         Some(ProviderError::Write(_)) => Code::WriteUncertain,
         Some(ProviderError::Inventory(_)) => Code::BiosInventory,

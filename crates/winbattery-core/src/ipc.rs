@@ -71,6 +71,8 @@ pub struct StatusSnapshot {
     pub protocol_version: u32,
     pub service_version: String,
     pub provider: Option<String>,
+    #[serde(default)]
+    pub charge_support: crate::provider::ChargeSupport,
     pub state: Option<ChargeState>,
     pub band_stop: u8,
     pub band_resume: u8,

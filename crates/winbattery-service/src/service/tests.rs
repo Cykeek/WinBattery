@@ -68,6 +68,7 @@ fn read_context_does_not_mask_a_typed_provider_cause() {
 }
 
 struct FakeProvider {
+    probe_error: Option<ProviderError>,
     state: ChargeState,
     writes: Vec<ChargeMode>,
     ignore_write: bool,
@@ -86,6 +87,9 @@ struct FakeProvider {
 
 impl ChargeControl for FakeProvider {
     fn probe(&mut self) -> std::result::Result<Capabilities, ProviderError> {
+        if let Some(error) = self.probe_error.take() {
+            return Err(error);
+        }
         Ok(capabilities())
     }
 
@@ -178,6 +182,7 @@ impl ChargeControl for FakeProvider {
 impl FakeProvider {
     fn new() -> Self {
         Self {
+            probe_error: None,
             state: ChargeState {
                 mode: ChargeMode::Inhibit,
                 percent: 82,
@@ -400,6 +405,7 @@ fn worker(policy: BiosPolicy) -> Worker<FakeProvider> {
         },
         engine: Engine::new(ChargeBand::new(80, DEFAULT_DELTA).unwrap(), policy),
         capabilities: capabilities(),
+        support: winbattery_core::provider::SupportState::Supported,
         inventory: None,
         inventory_at_ms: now_ms(),
         last_state: Some(state),
@@ -1170,6 +1176,76 @@ fn optional_inventory_failure_does_not_disable_charge_control() {
     assert!(worker.inventory_error.is_some());
     assert!(worker.status().provider.is_some());
     worker.tick(true).unwrap();
+}
+
+#[test]
+fn support_distinguishes_explicit_rejection_from_probe_failure_and_empty_bios() {
+    use winbattery_core::provider::SupportState;
+    for (error, expected) in [
+        (None, SupportState::Supported),
+        (
+            Some(ProviderError::Unsupported("unverified profile".into())),
+            SupportState::Unsupported,
+        ),
+        (
+            Some(ProviderError::Unavailable("access denied".into())),
+            SupportState::Unknown,
+        ),
+        (
+            Some(ProviderError::Read("temporary failure".into())),
+            SupportState::Unknown,
+        ),
+        (
+            Some(ProviderError::Protocol("unknown phase".into())),
+            SupportState::Unknown,
+        ),
+    ] {
+        let worker = Worker::initialize(
+            FakeProvider {
+                probe_error: error,
+                ..FakeProvider::new()
+            },
+            Settings {
+                stop: 80,
+                policy: BiosPolicy::MonitorOnly,
+            },
+            save_ok,
+            Store::disabled(),
+        )
+        .unwrap();
+        let status = worker.status();
+        assert_eq!(status.charge_support.state, expected);
+        assert!(status.charge_support.reported_at_ms > 0);
+        assert!(status.bios_features.is_empty());
+        assert!(worker.provider.writes.is_empty());
+    }
+}
+
+#[test]
+fn unsupported_without_battery_reading_still_reports_fresh_support_evidence() {
+    use crate::provider::Provider;
+    use winbattery_core::provider::SupportState;
+    let worker = Worker::initialize(
+        Provider::Unsupported("unverified profile".into()),
+        Settings {
+            stop: 80,
+            policy: BiosPolicy::MonitorOnly,
+        },
+        save_ok,
+        Store::disabled(),
+    )
+    .unwrap();
+    let status = worker.status();
+    assert_eq!(status.charge_support.state, SupportState::Unsupported);
+    assert!(status.charge_support.reported_at_ms > 0);
+    assert!(status.provider.is_none());
+    assert!(status.state.is_none());
+    assert_eq!(status.updated_at_ms, 0);
+    assert!(status.inventory_error.is_some());
+    assert_eq!(
+        status.effective,
+        winbattery_core::policy::EffectiveMode::Monitor
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use winbattery_core::provider::{BiosWriteError, Capabilities, ChargeControl, Pro
 pub enum Provider {
     Hp(Box<HpProvider>),
     Unsupported(String),
+    Unavailable(String),
 }
 
 impl Provider {
@@ -21,7 +22,10 @@ impl Provider {
                     "provider.detection_failed",
                     format!("no verified charge-control provider: {error}"),
                 );
-                Self::Unsupported(error.to_string())
+                match error {
+                    ProviderError::Unsupported(reason) => Self::Unsupported(reason),
+                    error => Self::Unavailable(error.to_string()),
+                }
             }
         }
     }
@@ -31,41 +35,42 @@ impl ChargeControl for Provider {
     fn probe(&mut self) -> Result<Capabilities, ProviderError> {
         match self {
             Self::Hp(provider) => provider.probe(),
-            Self::Unsupported(reason) => Ok(Capabilities {
-                provider: "unsupported".into(),
-                supports_inhibit: false,
-                supports_auto: false,
-                requires_ac: false,
-                quirks: vec![reason.clone()],
-            }),
+            Self::Unsupported(reason) => Err(ProviderError::Unsupported(reason.clone())),
+            Self::Unavailable(reason) => Err(ProviderError::Unavailable(reason.clone())),
         }
     }
 
     fn read(&mut self) -> Result<ChargeState, ProviderError> {
         match self {
             Self::Hp(provider) => provider.read(),
-            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+            Self::Unsupported(reason) | Self::Unavailable(reason) => {
+                Err(ProviderError::Unavailable(reason.clone()))
+            }
         }
     }
 
     fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError> {
         match self {
             Self::Hp(provider) => provider.write_mode(mode),
-            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+            Self::Unsupported(reason) | Self::Unavailable(reason) => {
+                Err(ProviderError::Unavailable(reason.clone()))
+            }
         }
     }
 
     fn read_health(&mut self) -> Option<HealthTelemetry> {
         match self {
             Self::Hp(provider) => provider.read_health(),
-            Self::Unsupported(_) => None,
+            Self::Unsupported(_) | Self::Unavailable(_) => None,
         }
     }
 
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
         match self {
             Self::Hp(provider) => provider.read_inventory(),
-            Self::Unsupported(reason) => Err(ProviderError::Unavailable(reason.clone())),
+            Self::Unsupported(reason) | Self::Unavailable(reason) => {
+                Err(ProviderError::Unavailable(reason.clone()))
+            }
         }
     }
 
@@ -77,9 +82,9 @@ impl ChargeControl for Provider {
     ) -> Result<(), BiosWriteError> {
         match self {
             Self::Hp(provider) => provider.write_bios_setting(id, expected_current, value),
-            Self::Unsupported(reason) => Err(BiosWriteError::NotSubmitted(
-                ProviderError::Unavailable(reason.clone()),
-            )),
+            Self::Unsupported(reason) | Self::Unavailable(reason) => Err(
+                BiosWriteError::NotSubmitted(ProviderError::Unavailable(reason.clone())),
+            ),
         }
     }
 }

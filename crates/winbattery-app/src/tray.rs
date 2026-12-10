@@ -332,6 +332,10 @@ unsafe fn open_menu(owner: HWND) {
 
 /// Remove the icon first: a process that dies with the icon registered leaves a
 /// ghost in the notification area until the shell notices.
+pub fn exit() {
+    unsafe { quit() }
+}
+
 unsafe fn quit() {
     unsafe {
         let icon = TRAY_HWND.load(Ordering::SeqCst);

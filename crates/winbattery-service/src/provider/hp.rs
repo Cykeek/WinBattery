@@ -353,11 +353,7 @@ impl HpProvider {
             .first()
             .and_then(|r| r.get_string("SMBIOSBIOSVersion").ok())
             .unwrap_or_default();
-        if !profile_matches(&manufacturer, &model, &board, &version) {
-            return Err(ProviderError::Unavailable(format!(
-                "No verified charge-control profile for {manufacturer} {model}, board {board}, BIOS {version}"
-            )));
-        }
+        verify_profile(&manufacturer, &model, &board, &version)?;
         let wmi = WmiConnection::connect(HP_NAMESPACE)
             .map_err(|e| ProviderError::Unavailable(format!("root\\wmi: {e}")))?;
         let bios_wmi = match WmiConnection::connect(HP_BIOS_NAMESPACE) {
@@ -912,6 +908,29 @@ fn profile_matches(manufacturer: &str, model: &str, board: &str, bios: &str) -> 
         && bios.trim().eq_ignore_ascii_case("F.25")
 }
 
+fn verify_profile(
+    manufacturer: &str,
+    model: &str,
+    board: &str,
+    bios: &str,
+) -> Result<(), ProviderError> {
+    if [manufacturer, model, board, bios]
+        .iter()
+        .any(|value| value.trim().is_empty())
+    {
+        return Err(ProviderError::Unavailable(
+            "Hardware identity is incomplete; support could not be checked".into(),
+        ));
+    }
+    if profile_matches(manufacturer, model, board, bios) {
+        Ok(())
+    } else {
+        Err(ProviderError::Unsupported(
+            "No verified charge-control profile for this hardware and BIOS".into(),
+        ))
+    }
+}
+
 fn bios_edit_block_reason(bios: &WmiConnection) -> Option<String> {
     let check = || -> Result<(), String> {
         let class = bios
@@ -1356,6 +1375,26 @@ mod tests {
             ("HP", "HP Laptop 15-fc0xxx", "8B2F", "F.26"),
         ] {
             assert!(!profile_matches(manufacturer, model, board, bios));
+        }
+    }
+
+    #[test]
+    fn unsupported_requires_complete_identity_not_missing_metadata() {
+        assert!(verify_profile("HP", "HP Laptop 15-fc0xxx", "8B2F", "F.25").is_ok());
+        assert!(matches!(
+            verify_profile("Other", "Other", "board", "version"),
+            Err(ProviderError::Unsupported(_))
+        ));
+        for (manufacturer, model, board, bios) in [
+            ("", "Other", "board", "version"),
+            ("Other", " ", "board", "version"),
+            ("Other", "Other", "", "version"),
+            ("Other", "Other", "board", ""),
+        ] {
+            assert!(matches!(
+                verify_profile(manufacturer, model, board, bios),
+                Err(ProviderError::Unavailable(_))
+            ));
         }
     }
 

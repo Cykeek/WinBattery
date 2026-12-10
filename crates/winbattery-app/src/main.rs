@@ -21,6 +21,7 @@ mod single;
 mod telemetry_collection;
 mod tray;
 mod tray_icon;
+mod unsupported_device;
 mod window_controls;
 
 use std::cell::RefCell;
@@ -148,6 +149,7 @@ fn lighten(color: u32, amount: f32) -> u32 {
 }
 
 struct WinBattery {
+    unsupported: unsupported_device::Gate,
     page: Page,
     status: Option<StatusSnapshot>,
     error: Option<DiagnosticError>,
@@ -196,6 +198,7 @@ impl WinBattery {
         };
 
         let mut app = Self {
+            unsupported: unsupported_device::Gate::default(),
             page,
             status: None,
             error: None,
@@ -260,6 +263,21 @@ impl WinBattery {
                     .await;
                 if this
                     .update(cx, |this, cx| {
+                        let now = Instant::now();
+                        let was_blocked = this.unsupported.blocked();
+                        this.unsupported
+                            .sync(this.status.as_ref(), winbattery_core::now_ms());
+                        if this.unsupported.expired(now) {
+                            crate::log::info(
+                                "app.unsupported_exit",
+                                "unsupported-device countdown completed; exiting app only",
+                            );
+                            tray::exit();
+                            return;
+                        }
+                        if this.unsupported.blocked() || was_blocked {
+                            cx.notify();
+                        }
                         let hovered = this.notification_hovered_cards.len();
                         this.notification_hovered_cards.retain(|id| {
                             this.notifications
@@ -440,6 +458,8 @@ impl WinBattery {
             self.rate_hover = None;
         }
         let online = self.status.is_some();
+        self.unsupported
+            .sync(self.status.as_ref(), winbattery_core::now_ms());
         if let Some(status) = &self.status {
             for (topic, body, action) in notifications::status_conditions(status) {
                 self.sync_popup(topic, body, action);
@@ -634,6 +654,9 @@ impl WinBattery {
     /// thread, then refresh. The pipe is blocking, so calling it inline would
     /// freeze the window whenever the service is slow.
     fn dispatch(&mut self, request: Request, cx: &mut Context<Self>, then_refresh: bool) {
+        if self.unsupported.blocked() {
+            return;
+        }
         if self.busy {
             crate::log::debug(
                 "app.action_refused_busy",
@@ -1655,6 +1678,16 @@ impl Render for WinBattery {
             }
         };
         let mut m = Metrics::new(root_w, root_h);
+        if self.unsupported.blocked() {
+            let now = Instant::now();
+            if self.unsupported.shown(now) {
+                crate::log::info(
+                    "app.unsupported_overlay",
+                    "unsupported device; closing app in 5 seconds",
+                );
+            }
+            return unsupported_device::overlay(root_w, root_h, p, self.unsupported.seconds(now));
+        }
         let home_overflow = page == Page::Home && m.stacked;
         if page == Page::Settings {
             m.columns = if m.content >= 900.0 { 2 } else { 1 };
@@ -4142,7 +4175,15 @@ fn main() {
                     }
                     // The title-bar close button defers to the owner's choice: the
                     // window hides and the icon keeps the app reachable.
-                    window.on_window_should_close(cx, |_window, _cx| {
+                    let view = cx.new(|cx| WinBattery::new(window, cx));
+                    let weak = view.downgrade();
+                    window.on_window_should_close(cx, move |_window, cx| {
+                        if weak.upgrade().is_some_and(|view| {
+                            let gate = &view.read(cx).unsupported;
+                            gate.blocked() && !gate.expired(Instant::now())
+                        }) {
+                            return false;
+                        }
                         let hides = tray::close_hides_window();
                         crate::log::detailed(
                             Level::Info,
@@ -4170,7 +4211,7 @@ fn main() {
                         tray::start(system_accent().unwrap_or(0x0067C0FF));
                     }
                     crate::log::info("app.window_open", "main window created");
-                    cx.new(|cx| WinBattery::new(window, cx))
+                    view
                 },
             )
             .expect("failed to open WinBattery window");
