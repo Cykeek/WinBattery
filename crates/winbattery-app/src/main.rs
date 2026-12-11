@@ -18,7 +18,10 @@ mod notifications;
 mod prefs;
 mod reply_order;
 mod single;
+mod startup_loading;
+mod startup_snapshot;
 mod telemetry_collection;
+mod tokens;
 mod tray;
 mod tray_icon;
 mod unsupported_device;
@@ -160,6 +163,8 @@ struct WinBattery {
     busy: bool,
     /// How far the service lifecycle got before the window opened.
     startup: Startup,
+    loading: startup_loading::State,
+    startup_events: Option<std::sync::mpsc::Receiver<startup_loading::Stage>>,
     service_started_at: Option<SystemTime>,
     /// What the title-bar close button does; persisted in %LOCALAPPDATA%.
     preferences: prefs::AppPrefs,
@@ -206,6 +211,8 @@ impl WinBattery {
             mutation: None,
             busy: true,
             startup: Startup::Starting,
+            loading: startup_loading::State::new(),
+            startup_events: None,
             service_started_at: None,
             preferences: prefs::load(),
             focus: cx.focus_handle(),
@@ -264,6 +271,10 @@ impl WinBattery {
                 if this
                     .update(cx, |this, cx| {
                         let now = Instant::now();
+                        if this.loading.running() {
+                            this.drain_startup_events();
+                            cx.notify();
+                        }
                         let was_blocked = this.unsupported.blocked();
                         this.unsupported
                             .sync(this.status.as_ref(), winbattery_core::now_ms());
@@ -354,7 +365,6 @@ impl WinBattery {
             }
         }
         app.ensure_service(cx);
-        app.refresh(cx);
         app.start_polling(cx);
         crate::log::detailed(
             Level::Info,
@@ -654,7 +664,7 @@ impl WinBattery {
     /// thread, then refresh. The pipe is blocking, so calling it inline would
     /// freeze the window whenever the service is slow.
     fn dispatch(&mut self, request: Request, cx: &mut Context<Self>, then_refresh: bool) {
-        if self.unsupported.blocked() {
+        if self.unsupported.blocked() || !self.loading.ready {
             return;
         }
         if self.busy {
@@ -733,7 +743,7 @@ impl WinBattery {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.startup == Startup::Starting {
+        if !self.loading.ready {
             return;
         }
         let epoch = self.replies.begin();
@@ -929,66 +939,121 @@ impl WinBattery {
     /// window what actually happened. The window must never claim a state the
     /// service has not reached.
     fn ensure_service(&mut self, cx: &mut Context<Self>) {
-        if client::private_capture() {
-            crate::log::debug(
-                "app.bootstrap_skipped",
-                "private capture seam; treating the service as ready",
-            );
-            self.startup = Startup::Ready;
-            cx.notify();
+        let Some(attempt) = self.loading.begin(Instant::now()) else {
             return;
-        }
+        };
+        let epoch = self.replies.begin();
+        self.startup = Startup::Starting;
+        self.busy = true;
+        self.status = None;
+        self.error = None;
+        self.unsupported.sync(None, winbattery_core::now_ms());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.startup_events = Some(receiver);
+        crate::log::detailed(
+            Level::Info,
+            "app.startup_attempt",
+            "startup attempt began",
+            None,
+            None,
+            Some("starting"),
+            serde_json::json!({"attempt":attempt}),
+        );
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (outcome, snapshot) = cx
                 .background_executor()
-                .spawn(async { bootstrap::ensure_service() })
-                .await;
-
-            let ready = outcome == Startup::Ready;
-            let (outcome_name, outcome_code) = match &outcome {
-                Startup::Ready => ("ready".to_string(), None),
-                Startup::Starting => ("starting".to_string(), None),
-                Startup::Failed(error) => ("failed".to_string(), Some(format!("{:?}", error.code))),
-                Startup::Stopped(error) => {
-                    ("stopped".to_string(), Some(format!("{:?}", error.code)))
-                }
-                Startup::Unresponsive(error) => (
-                    "unresponsive".to_string(),
-                    Some(format!("{:?}", error.code)),
-                ),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.startup = outcome;
-                crate::log::detailed(
-                    if ready { Level::Info } else { Level::Error },
-                    "app.bootstrap_outcome",
-                    format!("service startup outcome: {outcome_name}"),
-                    outcome_code.clone(),
-                    None,
-                    Some(outcome_name.as_str()),
-                    serde_json::json!({"ready": ready}),
-                );
-                if ready {
-                    this.refresh(cx);
-                } else {
-                    let (body, detail) = match &this.startup {
-                        Startup::Stopped(error) => (
-                            "Winbattery Services is not running".into(),
-                            Some(error.to_string()),
-                        ),
-                        Startup::Failed(error) | Startup::Unresponsive(error) => (
-                            notifications::service_message(Some(error.code)),
-                            Some(error.to_string()),
-                        ),
-                        _ => ("Service status unavailable".into(), None),
+                .spawn(async move {
+                    let progress = |stage| {
+                        let _ = sender.send(stage);
                     };
-                    this.push_service_notice(body, detail, notifications::Severity::Error);
-                    this.busy = false;
-                    cx.notify();
+                    let outcome = if client::private_capture() {
+                        progress(startup_loading::Stage::Starting);
+                        match client::request_ping_probe() {
+                            Ok(Response::Pong) => {
+                                progress(startup_loading::Stage::ReadingStatus);
+                                Startup::Ready
+                            }
+                            Err(error) => Startup::Failed(error),
+                            _ => Startup::Failed(DiagnosticError::new(
+                                Code::InvalidResponse,
+                                "The service returned no Pong.",
+                            )),
+                        }
+                    } else {
+                        bootstrap::ensure_service(progress)
+                    };
+                    let snapshot = (outcome == Startup::Ready).then(|| {
+                        startup_loading::first_status(client::request(&Request::GetStatus))
+                    });
+                    (outcome, snapshot)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.loading.accepts(attempt) || !this.replies.accepts(epoch) {
+                    return;
                 }
+                this.drain_startup_events();
+                this.startup_events = None;
+                let failure = match snapshot {
+                    Some(Ok(status)) => {
+                        this.apply_status(Ok(Response::Status(status)));
+                        None
+                    }
+                    Some(Err(error)) => Some(error),
+                    None => match &outcome {
+                        Startup::Failed(error)
+                        | Startup::Stopped(error)
+                        | Startup::Unresponsive(error) => Some(error.clone()),
+                        _ => Some(DiagnosticError::new(
+                            Code::MissingStatus,
+                            "The first service status is unavailable.",
+                        )),
+                    },
+                };
+                this.loading
+                    .finish(attempt, failure.clone(), Instant::now());
+                this.startup = if let Some(error) = &failure {
+                    if outcome == Startup::Ready {
+                        Startup::Failed(error.clone())
+                    } else {
+                        outcome
+                    }
+                } else {
+                    Startup::Ready
+                };
+                this.error = failure.clone();
+                this.busy = false;
+                crate::log::detailed(
+                    if failure.is_some() {
+                        Level::Error
+                    } else {
+                        Level::Info
+                    },
+                    "app.bootstrap_outcome",
+                    "startup attempt completed",
+                    failure.as_ref().map(|error| format!("{:?}", error.code)),
+                    Some(this.loading.elapsed(Instant::now()).as_millis() as u64),
+                    Some(if failure.is_some() { "failed" } else { "ready" }),
+                    serde_json::json!({
+                        "attempt": attempt,
+                        "percent": this.loading.percent(),
+                        "ready": this.loading.ready,
+                    }),
+                );
+                this.focus_seeded = false;
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn drain_startup_events(&mut self) {
+        if let Some(receiver) = &self.startup_events {
+            for stage in receiver.try_iter() {
+                self.loading.advance_current(stage);
+            }
+        }
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
@@ -996,7 +1061,7 @@ impl WinBattery {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let epoch = match this.update(cx, |this, _| {
-                    (!this.busy && this.startup != Startup::Starting).then(|| this.replies.begin())
+                    (!this.busy && this.loading.ready).then(|| this.replies.begin())
                 }) {
                     Ok(Some(epoch)) => epoch,
                     Ok(None) => continue,
@@ -1083,10 +1148,14 @@ impl WinBattery {
             .w(px(10.0))
             .h(px(10.0))
             .rounded_full()
-            .bg(rgba(if service_live { 0x0060CEFF } else { p.muted }))
+            .bg(rgba(if service_live {
+                tokens::ACCENT_PRIMARY
+            } else {
+                p.muted
+            }))
             .when(service_live, |dot| {
                 dot.shadow(vec![gpui::BoxShadow {
-                    color: rgba(0x0060CE40).into(),
+                    color: rgba((tokens::ACCENT_PRIMARY & 0xFFFFFF00) | 0x40).into(),
                     offset: gpui::point(px(0.0), px(0.0)),
                     blur_radius: px(20.0),
                     spread_radius: px(2.0),
@@ -1678,31 +1747,45 @@ impl Render for WinBattery {
             }
         };
         let mut m = Metrics::new(root_w, root_h);
-        if self.unsupported.blocked() {
-            let now = Instant::now();
-            if self.unsupported.shown(now) {
-                crate::log::info(
-                    "app.unsupported_overlay",
-                    "unsupported device; closing app in 5 seconds",
-                );
-            }
-            return unsupported_device::overlay(root_w, root_h, p, self.unsupported.seconds(now));
-        }
-        let home_overflow = page == Page::Home && m.stacked;
-        if page == Page::Settings {
-            m.columns = if m.content >= 900.0 { 2 } else { 1 };
-        }
-
-        // The window holds focus until a control takes it, so the first Tab lands
-        // on the first control instead of nowhere.
         if !self.focus_seeded {
             self.focus_seeded = true;
             let focus = self.focus.clone();
             cx.defer_in(window, move |_this, window, _cx| window.focus(&focus));
         }
         TAB_STOP.store(0, Ordering::Relaxed);
+        if self.unsupported.blocked() {
+            self.loading.end_handoff();
+            self.loading.release_snapshot(window);
+            let now = Instant::now();
+            if self.unsupported.shown(now) {
+                let focus = self.focus.clone();
+                cx.defer_in(window, move |_this, window, _cx| window.focus(&focus));
+                crate::log::info(
+                    "app.unsupported_overlay",
+                    "unsupported device; closing app in 5 seconds",
+                );
+            }
+            return unsupported_device::overlay(
+                root_w,
+                root_h,
+                p,
+                self.unsupported.seconds(now),
+                &self.focus,
+                window,
+                cx,
+            );
+        }
+        startup_loading::tick(self, window, cx);
+        if self.loading.show_loading() {
+            return startup_loading::view(root_w, root_h, p, self, window, cx)
+                .bg(rgba(home_palette(p).bg));
+        }
+        let home_overflow = page == Page::Home && m.stacked;
+        if page == Page::Settings {
+            m.columns = if m.content >= 900.0 { 2 } else { 1 };
+        }
 
-        div()
+        let home = div()
             .w(px(root_w))
             .h(px(root_h))
             .relative()
@@ -1830,7 +1913,8 @@ impl Render for WinBattery {
                 },
                 window,
                 cx,
-            ))
+            ));
+        startup_loading::handoff(self, home, root_w, root_h, p, window, cx)
     }
 }
 
@@ -2208,7 +2292,7 @@ fn caption_button(
                 .w(px(m.caption_glyph))
                 .h(px(m.caption_glyph))
                 .flex_shrink_0()
-                .text_color(rgba(0x929292FF)),
+                .text_color(rgba(tokens::TEXT_SECONDARY_ACCESSIBLE)),
         )
 }
 
@@ -2253,13 +2337,13 @@ fn caption_command(window: &mut Window, area: WindowControlArea) {
 
 fn home_palette(mut p: Palette) -> Palette {
     if p.bg == 0x202020FF {
-        p.bg = 0x1A1A1AFF;
-        p.surface = 0x212121FF;
-        p.surface_hover = 0x282828FF;
-        p.border = 0x2B2B2BFF;
-        p.muted = 0x929292FF;
-        p.accent = 0x0060CEFF;
-        p.accent_text = 0xFFFFFFFF;
+        p.bg = tokens::BG_APP;
+        p.surface = tokens::SURFACE_CARD;
+        p.surface_hover = tokens::SURFACE_HOVERED;
+        p.border = tokens::BORDER_SUBTLE;
+        p.muted = tokens::TEXT_SECONDARY_ACCESSIBLE;
+        p.accent = tokens::ACCENT_PRIMARY;
+        p.accent_text = tokens::TEXT_PRIMARY;
     }
     p
 }
@@ -2785,7 +2869,7 @@ fn stats_card(
                                         .top(px(-bar_top))
                                         .h(px(bar_area))
                                         .w(px(2.0))
-                                        .bg(rgba(0x535353FF)),
+                                        .bg(rgba(tokens::LIMIT_MARKER)),
                                 ),
                         ),
                     )
@@ -4177,13 +4261,23 @@ fn main() {
                     // window hides and the icon keeps the app reachable.
                     let view = cx.new(|cx| WinBattery::new(window, cx));
                     let weak = view.downgrade();
-                    window.on_window_should_close(cx, move |_window, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
                         if weak.upgrade().is_some_and(|view| {
                             let gate = &view.read(cx).unsupported;
-                            gate.blocked() && !gate.expired(Instant::now())
+                            gate.refuses_close(Instant::now())
                         }) {
                             return false;
                         }
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.loading.cancel_handoff() {
+                                view.loading.release_snapshot(window);
+                                crate::log::info(
+                                    "app.startup_handoff_cancelled",
+                                    "startup visual released before close; no replay",
+                                );
+                                cx.notify();
+                            }
+                        });
                         let hides = tray::close_hides_window();
                         crate::log::detailed(
                             Level::Info,

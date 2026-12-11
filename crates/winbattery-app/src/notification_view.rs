@@ -773,7 +773,7 @@ impl WinBattery {
     }
 }
 
-fn reduced_motion() -> bool {
+pub(crate) fn reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
@@ -805,7 +805,10 @@ struct Position {
     appeared_at: Instant,
 }
 
-fn easing(t: f32) -> f32 {
+pub(crate) fn easing(t: f32) -> f32 {
+    if t <= 0.0 || t >= 1.0 {
+        return t.clamp(0.0, 1.0);
+    }
     let t = t.clamp(0.0, 1.0);
     let mut low = 0.0;
     let mut high = 1.0;

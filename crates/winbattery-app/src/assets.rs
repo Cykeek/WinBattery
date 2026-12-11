@@ -27,6 +27,7 @@ impl AssetSource for Assets {
             return Ok(Some(Cow::Owned(svg.into_bytes())));
         }
         let bytes = match path {
+            "icons/laptop-remove.svg" => &include_bytes!("../assets/icons/laptop-remove.svg")[..],
             "icons/circle-check.svg" => &include_bytes!("../assets/icons/circle-check.svg")[..],
             "icons/alert-02.svg" => &include_bytes!("../assets/icons/alert-02.svg")[..],
             "icons/cancel-01.svg" => &include_bytes!("../assets/icons/cancel-01.svg")[..],
@@ -52,6 +53,7 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         if path == "icons" {
             Ok(vec![
+                "laptop-remove.svg".into(),
                 "circle-check.svg".into(),
                 "alert-02.svg".into(),
                 "cancel-01.svg".into(),

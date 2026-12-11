@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::startup_loading::Stage;
 use winbattery_core::devlog::Level;
 use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
 use winbattery_core::ipc::Response;
@@ -38,12 +39,13 @@ enum ServiceState {
     Running,
 }
 
-pub fn ensure_service() -> Startup {
+pub fn ensure_service(mut progress: impl FnMut(Stage)) -> Startup {
+    progress(Stage::Checking);
     crate::log::info("bootstrap.ensure_service", "ensuring service at startup");
     // Before the pipe is consulted: a build that changed the service binary
     // must reach SCM and the running process, or the window would draw numbers
     // from the previous build with no sign that it is doing so.
-    if let Err(error) = refresh_image() {
+    if let Err(error) = refresh_image(&mut progress) {
         crate::log::detailed(
             Level::Error,
             "bootstrap.image_failed",
@@ -59,7 +61,9 @@ pub fn ensure_service() -> Startup {
         );
     }
 
+    progress(Stage::Checking);
     if pipe_answers(Duration::from_millis(700)) {
+        progress(Stage::ReadingStatus);
         crate::log::detailed(
             Level::Info,
             "bootstrap.pipe_ready",
@@ -100,7 +104,7 @@ pub fn ensure_service() -> Startup {
         None,
         serde_json::json!({"running": running}),
     );
-    if running && let Err(error) = restart_if_stale() {
+    if running && let Err(error) = restart_if_stale(&mut progress) {
         crate::log::detailed(
             Level::Warn,
             "bootstrap.restart_failed",
@@ -118,6 +122,9 @@ pub fn ensure_service() -> Startup {
     if running {
         // The restart either replaced the running image or left it alone.
         running = service_running();
+    }
+    if !running {
+        progress(Stage::Starting);
     }
     if !running && let Err(error) = start_service() {
         crate::log::detailed(
@@ -142,7 +149,9 @@ pub fn ensure_service() -> Startup {
     } else {
         PIPE_WAIT
     };
+    progress(Stage::Waiting);
     if pipe_answers(window) {
+        progress(Stage::ReadingStatus);
         crate::log::detailed(
             Level::Info,
             "bootstrap.ready",
@@ -244,7 +253,7 @@ fn service_running() -> bool {
 /// Returns Ok even when the service is left alone: a restart is only attempted
 /// where this process can manage services, and only when the file is provably
 /// newer than the running image.
-fn restart_if_stale() -> Result<(), String> {
+fn restart_if_stale(progress: &mut impl FnMut(Stage)) -> Result<(), String> {
     if !can_manage_services() {
         return Ok(());
     }
@@ -267,6 +276,7 @@ fn restart_if_stale() -> Result<(), String> {
         return Ok(());
     }
 
+    progress(Stage::Starting);
     restart_service()
 }
 
@@ -611,7 +621,7 @@ fn ensure_registered_for_this_launch() -> Result<(), String> {
 /// Only a process that can manage services may do this, which is exactly the
 /// elevated copy of the window. A launch that cannot (the test seam, a declined
 /// prompt) keeps the service it has and never installs from the writable folder.
-fn refresh_image() -> Result<(), String> {
+fn refresh_image(progress: &mut impl FnMut(Stage)) -> Result<(), String> {
     if !can_manage_services() {
         crate::log::debug(
             "bootstrap.image_skipped",
@@ -619,6 +629,7 @@ fn refresh_image() -> Result<(), String> {
         );
         return Ok(());
     }
+    progress(Stage::Preparing);
     let source = shipped_service()?;
     let staged = staged_service()?;
     let changed = stage(&staged, &source)?;
@@ -632,7 +643,9 @@ fn refresh_image() -> Result<(), String> {
         serde_json::json!({"changed": changed}),
     );
     ensure_registered(&staged)?;
+    progress(Stage::Waiting);
     if changed && service_running() {
+        progress(Stage::Starting);
         crate::log::info(
             "bootstrap.image_restart",
             "staged service image changed; restarting the service",
