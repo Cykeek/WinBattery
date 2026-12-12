@@ -190,7 +190,7 @@ struct WinBattery {
     notification_task: gpui::Task<()>,
     notification_subscriptions: Vec<gpui::Subscription>,
     notification_exits: Vec<notification_view::NoticeExit>,
-    notification_positions: Vec<(u64, Rc<RefCell<Option<notification_view::PaintedNotice>>>)>,
+    notification_positions: Vec<(u64, Rc<RefCell<notification_view::NoticePresentation>>)>,
 }
 
 impl WinBattery {
@@ -321,8 +321,7 @@ impl WinBattery {
                             cx.notify();
                         }
                         let old = this.notification_exits.len();
-                        this.notification_exits
-                            .retain(|exit| exit.at.elapsed() < Duration::from_millis(200));
+                        this.notification_exits.retain(|exit| exit.active());
                         if old != this.notification_exits.len() {
                             cx.notify();
                         }
@@ -1315,7 +1314,7 @@ impl WinBattery {
         let stats = stats_card(status, self.busy, p, m, cx);
         let rate = charging_rate_card(status, self.rate_hover, p, m, cx);
         let graph = battery_graph_card(status, self.graph_hover, p, m, cx);
-        let runtime = app_usage_card(status, p, m);
+        let runtime = app_usage_card(status, p, m, cx);
         if m.stacked {
             return content.children([stats, health, runtime, rate, graph].into_iter().map(
                 |card| {
@@ -1892,9 +1891,15 @@ impl Render for WinBattery {
                                             .mx(px(m.gutter))
                                             .child(match page {
                                                 Page::Home => {
-                                                    self.home(&m, home_palette(p), window, cx)
+                                                    let content =
+                                                        self.home(&m, home_palette(p), window, cx);
+                                                    self.loading
+                                                        .appear(content, window)
+                                                        .into_any_element()
                                                 }
-                                                Page::Settings => self.settings(&m, p, cx),
+                                                Page::Settings => {
+                                                    self.settings(&m, p, cx).into_any_element()
+                                                }
                                             }),
                                     ),
                             )
@@ -2543,6 +2548,7 @@ fn app_chip(
     size: f32,
     p: Palette,
     m: &Metrics,
+    cx: &mut Context<WinBattery>,
 ) -> impl IntoElement {
     let radius = m.lerp(4.0, 8.0);
     let base = div()
@@ -2552,7 +2558,7 @@ fn app_chip(
         .flex()
         .items_center()
         .justify_center();
-    match appicons::icon_for(&row.exe_path) {
+    match appicons::icon_for(&row.exe_path, cx) {
         Some(icon) => base
             .rounded(px(radius))
             .overflow_hidden()
@@ -2581,7 +2587,12 @@ fn app_usage_caption(current: bool) -> &'static str {
     }
 }
 
-fn app_usage_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
+fn app_usage_card(
+    status: &StatusSnapshot,
+    p: Palette,
+    m: &Metrics,
+    cx: &mut Context<WinBattery>,
+) -> Div {
     let now = winbattery_core::now_ms();
     let usage = &status.app_usage;
     let current = status.reading_is_current(now);
@@ -2616,7 +2627,7 @@ fn app_usage_card(status: &StatusSnapshot, p: Palette, m: &Metrics) -> Div {
                             .flex()
                             .items_center()
                             .gap(px(m.lerp(6.0, 8.0)))
-                            .child(app_chip(row, chip, p, m))
+                            .child(app_chip(row, chip, p, m, cx))
                             .child(
                                 div().flex_1().min_w_0().overflow_hidden().child(
                                     txt(app_display_name(&row.name), m.type_lerp(10, 13), p.text)

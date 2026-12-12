@@ -16,7 +16,9 @@ const WIDTH: f32 = 415.0;
 const PADDING: f32 = 21.0;
 const INSET: f32 = 12.0;
 const STACK_OFFSET: f32 = 12.0;
-const MOTION: Duration = Duration::from_millis(200);
+use crate::tokens::motion;
+
+const MOTION: Duration = motion::TRANSITION;
 
 #[derive(Clone, Copy)]
 struct AlertLayout {
@@ -81,12 +83,44 @@ pub(crate) struct PaintedNotice {
     clip: Bounds<Pixels>,
     layout: AlertLayout,
     content: bool,
+    opacity: f32,
+}
+
+pub(crate) struct NoticePresentation {
+    notice: Notice,
+    painted: Option<PaintedNotice>,
+    motion: Option<Position>,
+    opacity: f32,
 }
 
 pub(crate) struct NoticeExit {
     notice: Notice,
     pub(crate) at: Instant,
     painted: PaintedNotice,
+    fade: RefCell<Option<ExitFade>>,
+}
+
+struct ExitFade {
+    from: f32,
+    at: Instant,
+    reduced: bool,
+}
+
+impl ExitFade {
+    fn sample(&mut self, now: Instant, reduced: bool) -> f32 {
+        let opacity = self.from
+            * (1.0
+                - easing(
+                    now.saturating_duration_since(self.at).as_secs_f32()
+                        / motion::duration(self.reduced).as_secs_f32(),
+                ));
+        if self.reduced != reduced {
+            self.from = opacity;
+            self.at = now;
+            self.reduced = reduced;
+        }
+        opacity
+    }
 }
 
 impl NoticeExit {
@@ -95,7 +129,26 @@ impl NoticeExit {
             notice,
             at,
             painted,
+            fade: RefCell::new(None),
         })
+    }
+
+    fn opacity(&self, now: Instant, reduced: bool) -> f32 {
+        self.fade
+            .borrow_mut()
+            .get_or_insert(ExitFade {
+                from: self.painted.opacity,
+                at: self.at,
+                reduced,
+            })
+            .sample(now, reduced)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.fade.borrow().as_ref().map_or_else(
+            || self.at.elapsed() < MOTION,
+            |fade| fade.at.elapsed() < motion::duration(fade.reduced),
+        )
     }
 }
 
@@ -194,8 +247,13 @@ impl WinBattery {
             .notification_positions
             .iter()
             .find(|(id, _)| *id == notice.id)
-            .and_then(|(_, position)| *position.borrow());
-        if let Some(painted) = painted {
+            .and_then(|(_, position)| position.borrow().painted);
+        if let Some(painted) = painted.filter(|_| {
+            !self
+                .notification_exits
+                .iter()
+                .any(|exit| exit.notice.id == notice.id)
+        }) {
             self.notification_exits
                 .extend(NoticeExit::new(notice, at, painted));
         }
@@ -490,6 +548,21 @@ impl WinBattery {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
+        let removed: Vec<_> = self
+            .notification_positions
+            .iter()
+            .filter(|(id, _)| {
+                !self
+                    .notifications
+                    .items()
+                    .iter()
+                    .any(|notice| notice.id == *id)
+            })
+            .map(|(_, presentation)| presentation.borrow().notice.clone())
+            .collect();
+        for notice in removed {
+            self.record_notification_exit(notice, Instant::now());
+        }
         self.notification_positions.retain(|(id, _)| {
             self.notifications
                 .items()
@@ -502,8 +575,15 @@ impl WinBattery {
                 .iter()
                 .any(|(id, _)| *id == notice.id)
             {
-                self.notification_positions
-                    .push((notice.id, Rc::new(RefCell::new(None))));
+                self.notification_positions.push((
+                    notice.id,
+                    Rc::new(RefCell::new(NoticePresentation {
+                        notice: notice.clone(),
+                        painted: None,
+                        motion: None,
+                        opacity: 0.0,
+                    })),
+                ));
             }
         }
         let items = self.notifications.items();
@@ -599,12 +679,25 @@ impl WinBattery {
         let mut cards = Vec::new();
         if viewport.scrollable {
             for notice in items {
-                stack = stack.child(self.positioned_notification(
-                    notice.id,
-                    self.notification_card(notice, &layout, true, p, cx),
-                    layout,
-                    true,
-                ));
+                stack = stack.child(NoticeMotion {
+                    id: ElementId::Name(format!("notice-motion-{}", notice.id).into()),
+                    child: Some(self.positioned_notification(
+                        notice.id,
+                        self.notification_card(notice, &layout, true, p, cx),
+                        layout,
+                        true,
+                    )),
+                    target_y: 0.0,
+                    presentation: self
+                        .notification_positions
+                        .iter()
+                        .find(|(id, _)| *id == notice.id)
+                        .unwrap()
+                        .1
+                        .clone(),
+                    scrollable: true,
+                    reduced,
+                });
             }
         }
         for (index, notice) in items.iter().enumerate().rev() {
@@ -644,8 +737,14 @@ impl WinBattery {
                 id: ElementId::Name(SharedString::from(format!("notice-motion-{}", notice.id))),
                 child: Some(self.positioned_notification(notice.id, card, layout, expanded || top)),
                 target_y: y,
-                created_at: notice.created_at,
-                exit_at: None,
+                presentation: self
+                    .notification_positions
+                    .iter()
+                    .find(|(id, _)| *id == notice.id)
+                    .unwrap()
+                    .1
+                    .clone(),
+                scrollable: false,
                 reduced,
             });
             offset += height + layout.gap;
@@ -679,28 +778,29 @@ impl WinBattery {
                         div()
                             .absolute()
                             .left(painted.bounds.origin.x - clip.origin.x)
-                            .top(painted.bounds.origin.y - clip.origin.y)
+                            .top(
+                                painted.bounds.origin.y - clip.origin.y
+                                    + px((if reduced { 0.0 } else { INSET })
+                                        * easing(
+                                            exit.at.elapsed().as_secs_f32()
+                                                / motion::duration(reduced).as_secs_f32(),
+                                        )),
+                            )
                             .w(painted.bounds.size.width)
                             .h(painted.bounds.size.height)
-                            .child(NoticeMotion {
-                                id: ElementId::Name(SharedString::from(format!(
-                                    "notice-exit-{}",
-                                    exit.notice.id
-                                ))),
-                                child: Some(div().child(self.notification_card(
-                                    &exit.notice,
-                                    &painted.layout,
-                                    false,
-                                    p,
-                                    cx,
-                                ))),
-                                target_y: 0.0,
-                                created_at: exit.notice.created_at,
-                                exit_at: Some(exit.at),
-                                reduced,
-                            }),
+                            .opacity(exit.opacity(Instant::now(), reduced))
+                            .child(self.notification_card(
+                                &exit.notice,
+                                &painted.layout,
+                                false,
+                                p,
+                                cx,
+                            )),
                     ),
             );
+        }
+        if !self.notification_exits.is_empty() {
+            window.request_animation_frame();
         }
         overlay
     }
@@ -726,11 +826,13 @@ impl WinBattery {
             .child(card)
             .on_children_prepainted(move |bounds, window, _| {
                 if let Some(bounds) = bounds.first() {
-                    *position.borrow_mut() = Some(PaintedNotice {
+                    let mut presentation = position.borrow_mut();
+                    presentation.painted = Some(PaintedNotice {
                         bounds: *bounds,
                         clip: window.content_mask().bounds,
                         layout,
                         content,
+                        opacity: presentation.opacity,
                     });
                 }
             })
@@ -793,8 +895,8 @@ struct NoticeMotion {
     id: ElementId,
     child: Option<Div>,
     target_y: f32,
-    created_at: Instant,
-    exit_at: Option<Instant>,
+    presentation: Rc<RefCell<NoticePresentation>>,
+    scrollable: bool,
     reduced: bool,
 }
 
@@ -802,27 +904,65 @@ struct Position {
     from: f32,
     to: f32,
     changed_at: Instant,
-    appeared_at: Instant,
+    opacity_from: f32,
+    opacity_at: Instant,
+    duration: Duration,
+    reduced: bool,
+    scrollable: bool,
 }
 
 pub(crate) fn easing(t: f32) -> f32 {
-    if t <= 0.0 || t >= 1.0 {
-        return t.clamp(0.0, 1.0);
+    t.clamp(0.0, 1.0)
+}
+
+impl Position {
+    fn opacity(&self, now: Instant) -> f32 {
+        self.opacity_from
+            + (1.0 - self.opacity_from)
+                * easing(
+                    now.saturating_duration_since(self.opacity_at).as_secs_f32()
+                        / self.duration.as_secs_f32(),
+                )
     }
-    let t = t.clamp(0.0, 1.0);
-    let mut low = 0.0;
-    let mut high = 1.0;
-    for _ in 0..12 {
-        let u = (low + high) * 0.5;
-        let x = 3.0 * (1.0 - u) * (1.0 - u) * u * 0.23 + 3.0 * (1.0 - u) * u * u * 0.32 + u * u * u;
-        if x < t {
-            low = u;
-        } else {
-            high = u;
+
+    fn sample(
+        &mut self,
+        target: f32,
+        reduced: bool,
+        scrollable: bool,
+        now: Instant,
+    ) -> (f32, f32, bool) {
+        let opacity = self.opacity(now);
+        let progress = easing(
+            now.saturating_duration_since(self.changed_at).as_secs_f32() / MOTION.as_secs_f32(),
+        );
+        let current = self.from + (self.to - self.from) * progress;
+        if reduced != self.reduced {
+            self.opacity_from = opacity;
+            self.opacity_at = now;
+            self.duration = motion::duration(reduced);
         }
+        if target != self.to || scrollable != self.scrollable || reduced != self.reduced {
+            self.from = if reduced || scrollable || self.scrollable {
+                target
+            } else {
+                current
+            };
+            self.to = target;
+            self.changed_at = now;
+        }
+        self.reduced = reduced;
+        self.scrollable = scrollable;
+        let progress = easing(
+            now.saturating_duration_since(self.changed_at).as_secs_f32() / MOTION.as_secs_f32(),
+        );
+        let y = self.from + (self.to - self.from) * progress;
+        (
+            y,
+            opacity,
+            opacity < 1.0 || (self.from != self.to && progress < 1.0),
+        )
     }
-    let u = (low + high) * 0.5;
-    1.0 - (1.0 - u).powi(3)
 }
 
 impl IntoElement for NoticeMotion {
@@ -843,88 +983,40 @@ impl Element for NoticeMotion {
     }
     fn request_layout(
         &mut self,
-        id: Option<&GlobalElementId>,
+        _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let now = Instant::now();
-        let target = self.target_y;
-        let (y, active, appeared_at) =
-            window.with_element_state(id.unwrap(), |old: Option<Position>, _| {
-                let mut state = old.unwrap_or(Position {
-                    from: target,
-                    to: target,
-                    changed_at: now,
-                    appeared_at: now,
-                });
-                let progress =
-                    now.duration_since(state.changed_at).as_secs_f32() / MOTION.as_secs_f32();
-                let current = state.from + (state.to - state.from) * easing(progress);
-                if state.to != target {
-                    state = Position {
-                        from: current,
-                        to: target,
-                        changed_at: now,
-                        appeared_at: state.appeared_at,
-                    };
-                }
-                let progress =
-                    now.duration_since(state.changed_at).as_secs_f32() / MOTION.as_secs_f32();
-                let y = if self.reduced {
-                    target
-                } else {
-                    state.from + (state.to - state.from) * easing(progress)
-                };
-                (
-                    (
-                        y,
-                        progress < 1.0 && state.from != state.to && !self.reduced,
-                        state.appeared_at,
-                    ),
-                    state,
-                )
-            });
-        let duration = if self.reduced {
-            0.12
-        } else {
-            MOTION.as_secs_f32()
-        };
-        let progress = self
-            .exit_at
-            .map_or_else(
-                || {
-                    now.duration_since(appeared_at.max(self.created_at))
-                        .as_secs_f32()
-                        / duration
-                },
-                |at| now.duration_since(at).as_secs_f32() / duration,
-            )
-            .clamp(0.0, 1.0);
-        let opacity = if self.exit_at.is_some() {
-            1.0 - easing(progress)
-        } else {
-            easing(progress)
-        };
-        let displacement = if self.reduced {
+        let mut presentation = self.presentation.borrow_mut();
+        let appeared = now.max(presentation.notice.created_at);
+        let state = presentation.motion.get_or_insert_with(|| Position {
+            from: self.target_y,
+            to: self.target_y,
+            changed_at: now,
+            opacity_from: 0.0,
+            opacity_at: appeared,
+            duration: motion::duration(self.reduced),
+            reduced: self.reduced,
+            scrollable: self.scrollable,
+        });
+        let (y, opacity, active) = state.sample(self.target_y, self.reduced, self.scrollable, now);
+        presentation.opacity = opacity;
+        let displacement = if self.reduced || self.scrollable {
             0.0
         } else {
-            (if self.exit_at.is_some() {
-                easing(progress)
-            } else {
-                1.0 - easing(progress)
-            }) * INSET
+            (1.0 - opacity) * INSET
         };
         let mut child = self
             .child
             .take()
             .unwrap()
-            .absolute()
-            .bottom_0()
+            .when(!self.scrollable, |child| child.absolute().bottom_0())
             .opacity(opacity)
             .into_any_element();
         let layout = child.request_layout(window, cx);
-        if active || progress < 1.0 {
+        if active {
             window.request_animation_frame();
         }
         (layout, (child, y + displacement))
@@ -981,12 +1073,70 @@ mod tests {
             clip: Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(982.0), px(568.0))),
             layout: AlertLayout::new(982.0, 568.0),
             content: true,
+            opacity: 0.25,
         };
         let exit = NoticeExit::new(notice.clone(), now, painted).unwrap();
+        assert_eq!(exit.opacity(now, false), 0.25);
         assert_eq!(exit.painted.bounds, painted.bounds);
         assert_eq!(exit.painted.clip, painted.clip);
         painted.content = false;
         assert!(NoticeExit::new(notice, now, painted).is_none());
+    }
+
+    #[test]
+    fn notification_clock_is_linear() {
+        assert_eq!(easing(0.25), 0.25);
+        assert_eq!(easing(0.5), 0.5);
+        assert_eq!(easing(-1.0), 0.0);
+        assert_eq!(easing(2.0), 1.0);
+    }
+
+    #[test]
+    fn notice_retarget_and_preference_change_preserve_current_opacity() {
+        let now = Instant::now();
+        let mut state = Position {
+            from: 0.0,
+            to: -100.0,
+            changed_at: now,
+            opacity_from: 0.0,
+            opacity_at: now,
+            duration: MOTION,
+            reduced: false,
+            scrollable: false,
+        };
+        let middle = now + MOTION / 2;
+        assert_eq!(
+            state.sample(-200.0, false, false, middle),
+            (-50.0, 0.5, true)
+        );
+        assert_eq!(
+            state.sample(-200.0, false, false, middle + MOTION / 2),
+            (-125.0, 1.0, true)
+        );
+        let mut fade = ExitFade {
+            from: 0.5,
+            at: now,
+            reduced: false,
+        };
+        assert_eq!(fade.sample(middle, true), 0.25);
+        assert_eq!(fade.sample(middle, true), 0.25);
+        assert_eq!(fade.sample(middle + motion::REDUCED / 2, true), 0.125);
+        let mut state = Position {
+            from: 0.0,
+            to: 0.0,
+            changed_at: now,
+            opacity_from: 0.0,
+            opacity_at: now,
+            duration: MOTION,
+            reduced: false,
+            scrollable: false,
+        };
+        assert_eq!(state.sample(0.0, true, true, middle), (0.0, 0.5, true));
+        assert_eq!(state.sample(0.0, true, true, middle), (0.0, 0.5, true));
+        assert_eq!(
+            state.sample(0.0, true, false, middle + motion::REDUCED),
+            (0.0, 1.0, false)
+        );
     }
 
     #[test]

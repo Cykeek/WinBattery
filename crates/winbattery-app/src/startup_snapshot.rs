@@ -9,18 +9,61 @@ pub(crate) struct Snapshot {
     width: f32,
     height: f32,
     client: (f32, f32),
+    scale: f32,
 }
 
 impl Snapshot {
-    pub(crate) fn view(&self, progress: f32) -> Div {
-        let index = (progress * (self.images.len() - 1) as f32).round() as usize;
+    pub(crate) fn view(&self, progress: f32, background: u32) -> Div {
+        let (index, lower, upper) = blend_weights(progress);
+        let (width, height) = (self.client.0 / self.scale, self.client.1 / self.scale);
+        let background = |x, y, width: f32, height: f32| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(width.max(0.0)))
+                .h(px(height.max(0.0)))
+                .bg(gpui::rgba(background))
+                .opacity(1.0 - progress)
+        };
         div()
             .absolute()
-            .left(px(self.x))
-            .top(px(self.y))
-            .w(px(self.width))
-            .h(px(self.height))
-            .child(gpui::img(self.images[index].clone()).absolute().size_full())
+            .w(px(width))
+            .h(px(height))
+            .child(background(0.0, 0.0, width, self.y))
+            .child(background(
+                0.0,
+                self.y + self.height,
+                width,
+                height - self.y - self.height,
+            ))
+            .child(background(0.0, self.y, self.x, self.height))
+            .child(background(
+                self.x + self.width,
+                self.y,
+                width - self.x - self.width,
+                self.height,
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(self.x))
+                    .top(px(self.y))
+                    .w(px(self.width))
+                    .h(px(self.height))
+                    .child(
+                        gpui::img(self.images[index].clone())
+                            .absolute()
+                            .size_full()
+                            .opacity(lower),
+                    )
+                    .child(
+                        gpui::img(self.images[index + 1].clone())
+                            .absolute()
+                            .size_full()
+                            .opacity(upper),
+                    ),
+            )
     }
 
     pub(crate) fn matches_size(&self, client: (f32, f32)) -> bool {
@@ -34,6 +77,15 @@ impl Snapshot {
             }
         }
     }
+}
+
+fn blend_weights(progress: f32) -> (usize, f32, f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    let position = progress * 4.0;
+    let index = (position.floor() as usize).min(3);
+    let upper = (1.0 - progress) * (position - index as f32);
+    let lower = (1.0 - progress - upper) / (1.0 - upper);
+    (index, lower, upper)
 }
 
 pub(crate) fn capture(
@@ -140,7 +192,10 @@ pub(crate) fn capture(
         let start = (row as usize * width as usize + x as usize) * 4;
         crop.extend_from_slice(&captured[start..start + crop_width as usize * 4]);
     }
-    let original = foreground(&crop, background);
+    let mut original = crop;
+    for pixel in original.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
     let foreground_ms = started.elapsed().as_millis();
     let mut images = Vec::with_capacity(5);
     let mut filter_ms = 0;
@@ -186,31 +241,8 @@ pub(crate) fn capture(
         width: crop_width as f32 / scale,
         height: crop_height as f32 / scale,
         client,
+        scale,
     })
-}
-
-fn foreground(pixels: &[u8], background: [u8; 3]) -> Vec<u8> {
-    let mut result = pixels.to_vec();
-    for pixel in result.chunks_exact_mut(4) {
-        let alpha = (0..3)
-            .map(|c| {
-                let (value, bg) = (u32::from(pixel[c]), u32::from(background[c]));
-                if value >= bg {
-                    (value - bg) * 255 / (255 - bg).max(1)
-                } else {
-                    (bg - value) * 255 / bg.max(1)
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        for c in 0..3 {
-            pixel[c] = (i32::from(pixel[c])
-                - (u32::from(background[c]) * (255 - alpha) / 255) as i32)
-                .clamp(0, alpha as i32) as u8;
-        }
-        pixel[3] = alpha as u8;
-    }
-    result
 }
 
 fn downsample(
@@ -220,6 +252,9 @@ fn downsample(
     target_width: usize,
     target_height: usize,
 ) -> Vec<u8> {
+    if width == target_width && height == target_height {
+        return pixels.to_vec();
+    }
     let mut output = Vec::with_capacity(target_width * target_height * 4);
     for y in 0..target_height {
         for x in 0..target_width {
@@ -247,40 +282,51 @@ fn box_blur(pixels: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8
     let mut horizontal = vec![0; pixels.len()];
     let mut output = vec![0; pixels.len()];
     for row in 0..height {
-        for channel in 0..4 {
-            let mut sum = 0u32;
-            for column in 0..width + radius {
+        let mut sum = [0u32; 4];
+        for column in 0..width + radius {
+            for (channel, sum) in sum.iter_mut().enumerate() {
                 if column < width {
-                    sum += u32::from(pixels[(row * width + column) * 4 + channel]);
+                    *sum += u32::from(pixels[(row * width + column) * 4 + channel]);
                 }
                 if column > 2 * radius {
-                    sum -= u32::from(pixels[(row * width + column - 2 * radius - 1) * 4 + channel]);
+                    *sum -=
+                        u32::from(pixels[(row * width + column - 2 * radius - 1) * 4 + channel]);
                 }
-                if column >= radius {
-                    let at = column - radius;
-                    let count = (at + radius + 1).min(width) - at.saturating_sub(radius);
-                    horizontal[(row * width + at) * 4 + channel] = (sum / count as u32) as u8;
+            }
+            if column >= radius {
+                let at = column - radius;
+                let count = ((at + radius + 1).min(width) - at.saturating_sub(radius)) as u32;
+                for (channel, sum) in sum.iter().enumerate() {
+                    horizontal[(row * width + at) * 4 + channel] = (sum / count) as u8;
                 }
             }
         }
     }
-    for column in 0..width {
-        for channel in 0..4 {
-            let mut sum = 0u32;
-            for row in 0..height + radius {
-                if row < height {
-                    sum += u32::from(horizontal[(row * width + column) * 4 + channel]);
-                }
-                if row > 2 * radius {
-                    sum -= u32::from(
-                        horizontal[((row - 2 * radius - 1) * width + column) * 4 + channel],
-                    );
-                }
-                if row >= radius {
-                    let at = row - radius;
-                    let count = (at + radius + 1).min(height) - at.saturating_sub(radius);
-                    output[(at * width + column) * 4 + channel] = (sum / count as u32) as u8;
-                }
+    let stride = width * 4;
+    let mut sums = vec![0u32; stride];
+    for row in 0..height + radius {
+        if row < height {
+            for (sum, value) in sums
+                .iter_mut()
+                .zip(&horizontal[row * stride..(row + 1) * stride])
+            {
+                *sum += u32::from(*value);
+            }
+        }
+        if row > 2 * radius {
+            let at = row - 2 * radius - 1;
+            for (sum, value) in sums
+                .iter_mut()
+                .zip(&horizontal[at * stride..(at + 1) * stride])
+            {
+                *sum -= u32::from(*value);
+            }
+        }
+        if row >= radius {
+            let at = row - radius;
+            let count = ((at + radius + 1).min(height) - at.saturating_sub(radius)) as u32;
+            for (value, sum) in output[at * stride..(at + 1) * stride].iter_mut().zip(&sums) {
+                *value = (sum / count) as u8;
             }
         }
     }
@@ -310,10 +356,16 @@ fn encode_bmp(width: u32, height: u32, premultiplied: &[u8]) -> Vec<u8> {
     out[28..30].copy_from_slice(&32u16.to_le_bytes());
     for row in premultiplied.chunks_exact(width as usize * 4).rev() {
         for pixel in row.chunks_exact(4) {
-            for &channel in &pixel[..3] {
-                out.push((u32::from(channel) * 255 / u32::from(pixel[3]).max(1)).min(255) as u8);
+            if pixel[3] == 255 {
+                out.extend_from_slice(pixel);
+            } else {
+                for &channel in &pixel[..3] {
+                    out.push(
+                        (u32::from(channel) * 255 / u32::from(pixel[3]).max(1)).min(255) as u8,
+                    );
+                }
+                out.push(pixel[3]);
             }
-            out.push(pixel[3]);
         }
     }
     out
@@ -322,6 +374,20 @@ fn encode_bmp(width: u32, height: u32, premultiplied: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_layers_interpolate_without_alpha_dips_or_boundary_jumps() {
+        for step in 0..=1000 {
+            let progress = step as f32 / 1000.0;
+            let (index, lower, upper) = blend_weights(progress);
+            let position = progress * 4.0;
+            let mix = position - position.floor();
+            assert_eq!(index, (position.floor() as usize).min(3));
+            let expected_upper = (1.0 - progress) * mix;
+            assert!((upper - expected_upper).abs() < 0.00001);
+            assert!((lower * (1.0 - upper) + upper - (1.0 - progress)).abs() < 0.00001);
+        }
+    }
 
     #[test]
     fn blurred_levels_reduce_pixel_work_without_changing_logical_bounds() {
@@ -334,25 +400,62 @@ mod tests {
     }
 
     #[test]
-    fn filter_removes_only_background_preserves_composite_and_spreads_real_pixels() {
+    fn sliding_filter_matches_separable_reference_at_edges_and_small_sizes() {
+        for (width, height) in [(1usize, 1usize), (2, 3), (7, 5), (24, 19)] {
+            let pixels: Vec<u8> = (0..width * height * 4)
+                .map(|i| ((i * 73 + i / 7) % 256) as u8)
+                .collect();
+            for radius in 0..=4 {
+                let mut horizontal = pixels.clone();
+                let mut expected = pixels.clone();
+                for y in 0..height {
+                    for x in 0..width {
+                        let left = x.saturating_sub(radius);
+                        let right = (x + radius + 1).min(width);
+                        for c in 0..4 {
+                            horizontal[(y * width + x) * 4 + c] = ((left..right)
+                                .map(|at| u32::from(pixels[(y * width + at) * 4 + c]))
+                                .sum::<u32>()
+                                / (right - left) as u32)
+                                as u8;
+                        }
+                    }
+                }
+                for y in 0..height {
+                    let top = y.saturating_sub(radius);
+                    let bottom = (y + radius + 1).min(height);
+                    for x in 0..width {
+                        for c in 0..4 {
+                            expected[(y * width + x) * 4 + c] = ((top..bottom)
+                                .map(|at| u32::from(horizontal[(at * width + x) * 4 + c]))
+                                .sum::<u32>()
+                                / (bottom - top) as u32)
+                                as u8;
+                        }
+                    }
+                }
+                assert_eq!(
+                    box_blur(&pixels, width, height, radius),
+                    expected,
+                    "{width}x{height} radius {radius}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_filter_preserves_background_and_spreads_real_pixels() {
         let mut pixels = [26, 26, 26, 255].repeat(25);
         pixels[12 * 4..13 * 4].copy_from_slice(&[255, 255, 255, 255]);
-        let clear = foreground(&pixels, [26, 26, 26]);
-        assert_eq!(&clear[0..4], &[0, 0, 0, 0]);
-        assert_eq!(&clear[48..52], &[255, 255, 255, 255]);
-        let blurred = box_blur(&clear, 5, 5, 1);
-        assert!(blurred[48] < 255 && blurred[48] > 0);
-        assert!(blurred[44] > 0);
-        assert_eq!(box_blur(&clear, 5, 5, 0), clear);
-        for background in [[26, 26, 26], [240, 240, 240]] {
-            for color in [[131, 131, 131], [0, 96, 206], [218, 0, 0], [0, 0, 0]] {
-                let source = [color[0], color[1], color[2], 255];
-                let premult = foreground(&source, background);
-                for channel in 0..3 {
-                    let reconstructed = u32::from(premult[channel])
-                        + u32::from(background[channel]) * (255 - u32::from(premult[3])) / 255;
-                    assert!(reconstructed.abs_diff(u32::from(color[channel])) <= 1);
-                }
+        let blurred = box_blur(&pixels, 5, 5, 1);
+        assert!(blurred[48] < 255 && blurred[48] > 26);
+        assert!(blurred[44] > 26);
+        assert!(blurred.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert_eq!(box_blur(&pixels, 5, 5, 0), pixels);
+        for background in [[26, 26, 26, 255], [240, 240, 240, 255]] {
+            let pixels = background.repeat(25);
+            for radius in 0..=4 {
+                assert_eq!(box_blur(&pixels, 5, 5, radius), pixels);
             }
         }
     }

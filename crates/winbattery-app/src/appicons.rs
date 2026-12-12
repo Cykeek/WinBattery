@@ -3,8 +3,8 @@
 //! The App Usage row carries the app's measured identity — its exe basename and
 //! now its full image path. Windows' shell can hand back the icon embedded in
 //! that executable, so the card shows the app's *own* icon rather than a
-//! fabricated chip. This runs in the app (the interactive user session, where
-//! the shell state lives), never in the LocalSystem service.
+//! fabricated chip. Extraction runs on the app's background executor, never on
+//! the render thread or in the LocalSystem service.
 //!
 //! The path is `SHGetFileInfoW` → `HICON` → `GetDIBits` color and legacy-mask
 //! alpha → a hand-built BITMAPV4HEADER BMP. That header is byte-for-byte what
@@ -19,28 +19,72 @@ use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
 
+#[derive(Default)]
+struct Cache {
+    icons: HashMap<String, Option<Arc<Image>>>,
+    pending: bool,
+}
+
+impl Cache {
+    fn request(&mut self, path: &str) -> bool {
+        if path.is_empty() || self.pending || self.icons.contains_key(path) {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    fn complete(&mut self, path: String, icon: Option<Arc<Image>>) {
+        self.icons.insert(path, icon);
+        self.pending = false;
+    }
+}
+
 thread_local! {
-    /// One extraction per executable path; the app is a single-threaded UI, and
-    /// `Image` is cheap to clone (`Arc`-backed).
-    static CACHE: RefCell<HashMap<String, Option<Arc<Image>>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
 /// The icon extracted from the executable at `exe_path`, or `None` when the
 /// shell cannot supply one — the caller then falls back to its monogram chip.
-pub fn icon_for(exe_path: &str) -> Option<Arc<Image>> {
+pub fn icon_for(exe_path: &str, cx: &mut gpui::Context<crate::WinBattery>) -> Option<Arc<Image>> {
     if exe_path.is_empty() {
         return None;
     }
     CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().get(exe_path) {
+        if let Some(hit) = cache.borrow().icons.get(exe_path) {
             return hit.clone();
         }
-        let icon =
-            extract_bmp(exe_path).map(|bmp| Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)));
-        cache
-            .borrow_mut()
-            .insert(exe_path.to_string(), icon.clone());
-        icon
+        if cache.borrow_mut().request(exe_path) {
+            let path = exe_path.to_string();
+            cx.spawn(async move |entity, cx| {
+                let (path, icon) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let started = std::time::Instant::now();
+                        let icon = extract_bmp(&path)
+                            .map(|bmp| Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)));
+                        crate::log::detailed(
+                            winbattery_core::devlog::Level::Info,
+                            "app.icon_prepared",
+                            "background shell icon extraction completed",
+                            None,
+                            Some(started.elapsed().as_millis() as u64),
+                            Some(if icon.is_some() {
+                                "ready"
+                            } else {
+                                "unavailable"
+                            }),
+                            serde_json::Value::Null,
+                        );
+                        (path, icon)
+                    })
+                    .await;
+                CACHE.with(|cache| cache.borrow_mut().complete(path, icon));
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        None
     })
 }
 
@@ -292,4 +336,17 @@ mod tests {
         }
         assert!(checked > 0, "at least one real executable supplied an icon");
     }
+}
+#[test]
+fn icon_misses_are_single_flight_and_failures_are_cached() {
+    let mut cache = Cache::default();
+    assert!(!cache.request(""));
+    assert!(cache.request("first.exe"));
+    assert!(!cache.request("first.exe"));
+    assert!(!cache.request("second.exe"));
+    cache.complete("first.exe".into(), None);
+    assert!(!cache.request("first.exe"));
+    assert!(cache.request("second.exe"));
+    cache.complete("second.exe".into(), None);
+    assert!(!cache.request("second.exe"));
 }

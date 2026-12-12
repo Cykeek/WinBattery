@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crate::tokens::motion;
 use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
 use winbattery_core::ipc::{Response, StatusSnapshot};
 
@@ -20,6 +21,9 @@ pub(crate) struct State {
     started: Instant,
     finished: Option<Instant>,
     completed: u8,
+    fill_from: f32,
+    fill_to: f32,
+    fill_at: Instant,
     stage: Stage,
     pub(crate) error: Option<DiagnosticError>,
     pub(crate) ready: bool,
@@ -37,12 +41,16 @@ enum Presentation {
 
 impl State {
     pub(crate) fn new() -> Self {
+        let now = Instant::now();
         Self {
             attempt: 0,
             active: false,
-            started: Instant::now(),
+            started: now,
             finished: None,
             completed: 1,
+            fill_from: 25.0,
+            fill_to: 25.0,
+            fill_at: now,
             stage: Stage::Checking,
             error: None,
             ready: false,
@@ -60,6 +68,9 @@ impl State {
         self.started = now;
         self.finished = None;
         self.completed = 1;
+        self.fill_from = 25.0;
+        self.fill_to = 25.0;
+        self.fill_at = now;
         self.stage = Stage::Checking;
         self.error = None;
         self.ready = false;
@@ -71,7 +82,7 @@ impl State {
         self.active && self.attempt == attempt
     }
 
-    pub(crate) fn advance(&mut self, attempt: u64, stage: Stage) {
+    pub(crate) fn advance(&mut self, attempt: u64, stage: Stage, now: Instant) {
         if !self.accepts(attempt) {
             return;
         }
@@ -81,6 +92,7 @@ impl State {
             Stage::ReadingStatus => 3,
             _ => 1,
         });
+        self.retarget_fill(now);
     }
 
     pub(crate) fn finish(
@@ -98,6 +110,7 @@ impl State {
         self.error = error;
         if self.ready {
             self.completed = 4;
+            self.retarget_fill(now);
             self.presentation = Presentation::Complete;
         }
         true
@@ -105,6 +118,27 @@ impl State {
 
     pub(crate) fn percent(&self) -> u8 {
         self.completed * 25
+    }
+
+    fn displayed_percent(&self, now: Instant) -> f32 {
+        let progress = (self
+            .finished
+            .filter(|_| !self.ready)
+            .unwrap_or(now)
+            .saturating_duration_since(self.fill_at)
+            .as_secs_f32()
+            / motion::PROGRESS.as_secs_f32())
+        .clamp(0.0, 1.0);
+        self.fill_from + (self.fill_to - self.fill_from) * progress
+    }
+
+    fn retarget_fill(&mut self, now: Instant) {
+        let target = f32::from(self.percent());
+        if self.fill_to != target {
+            self.fill_from = self.displayed_percent(now);
+            self.fill_to = target;
+            self.fill_at = now;
+        }
     }
 
     pub(crate) fn elapsed(&self, now: Instant) -> Duration {
@@ -118,14 +152,17 @@ impl State {
     }
 
     pub(crate) fn advance_current(&mut self, stage: Stage) {
-        self.advance(self.attempt, stage);
+        self.advance(self.attempt, stage, Instant::now());
     }
 
-    fn prepare_handoff(&mut self, attempt: u64) -> bool {
-        if self.attempt != attempt || !matches!(self.presentation, Presentation::Complete) {
+    fn prepare_handoff(&mut self, attempt: u64, now: Instant) -> bool {
+        if self.attempt != attempt
+            || !matches!(self.presentation, Presentation::Complete)
+            || self.displayed_percent(now) < 100.0
+        {
             return false;
         }
-        self.presentation = Presentation::Capturing(Instant::now());
+        self.presentation = Presentation::Capturing(now);
         true
     }
 
@@ -149,11 +186,36 @@ impl State {
 
     fn handoff_progress(&self, now: Instant) -> Option<f32> {
         match self.presentation {
-            Presentation::Handoff { started, reduced } => Some(crate::notification_view::easing(
-                now.saturating_duration_since(started).as_secs_f32()
-                    / if reduced { 0.12 } else { 0.2 },
-            )),
+            Presentation::Handoff { started, reduced } => Some(
+                (now.saturating_duration_since(started).as_secs_f32()
+                    / motion::duration(reduced).as_secs_f32())
+                .clamp(0.0, 1.0),
+            ),
             _ => None,
+        }
+    }
+
+    fn appearance_offset(&self, now: Instant) -> f32 {
+        if matches!(
+            self.presentation,
+            Presentation::Handoff { reduced: false, .. }
+        ) {
+            (1.0 - self.handoff_progress(now).unwrap_or(1.0)) * crate::tokens::startup::STARTUP_RISE
+        } else {
+            0.0
+        }
+    }
+
+    pub(crate) fn appear(&self, child: gpui::Div, window: &gpui::Window) -> impl gpui::IntoElement {
+        Appearance {
+            child: Some(child),
+            offset: if self.snapshot.as_ref().is_some_and(|snapshot| {
+                !snapshot.matches_size(crate::client_size(window).unwrap_or_default())
+            }) {
+                0.0
+            } else {
+                self.appearance_offset(Instant::now())
+            },
         }
     }
 
@@ -183,17 +245,107 @@ impl State {
     }
 }
 
+struct Appearance {
+    child: Option<gpui::Div>,
+    offset: f32,
+}
+
+impl gpui::IntoElement for Appearance {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for Appearance {
+    type RequestLayoutState = gpui::AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        use gpui::IntoElement;
+        let mut child = self.child.take().unwrap().into_any_element();
+        let layout = child.request_layout(window, cx);
+        (layout, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        window.with_element_offset(
+            gpui::point(gpui::px(0.0), gpui::px(self.offset)),
+            |window| {
+                child.prepaint(window, cx);
+            },
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
 pub(crate) fn tick(
     app: &mut crate::WinBattery,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<crate::WinBattery>,
 ) {
+    let now = Instant::now();
+    let reduced = if cfg!(feature = "dev-logs") && crate::client::private_capture() {
+        match std::env::var("BG_STARTUP_REDUCED_MOTION").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => crate::notification_view::reduced_motion(),
+        }
+    } else {
+        crate::notification_view::reduced_motion()
+    };
+    if reduced {
+        app.loading.fill_from = app.loading.fill_to;
+    }
+    if app.loading.error.is_none()
+        && app.loading.show_loading()
+        && app.loading.displayed_percent(now) < app.loading.fill_to
+    {
+        window.request_animation_frame();
+    }
     if matches!(app.loading.presentation, Presentation::Loading) {
         app.loading.release_snapshot(window);
     }
     if matches!(app.loading.presentation, Presentation::Complete) {
         let attempt = app.loading.attempt;
-        app.loading.prepare_handoff(attempt);
+        if !app.loading.prepare_handoff(attempt, now) {
+            return;
+        }
         let entity = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |app, cx| {
@@ -207,15 +359,6 @@ pub(crate) fn tick(
                     "app.startup_complete_frame",
                     "verified 100 percent frame presented",
                 );
-                let reduced = if cfg!(feature = "dev-logs") && crate::client::private_capture() {
-                    match std::env::var("BG_STARTUP_REDUCED_MOTION").as_deref() {
-                        Ok("1") => true,
-                        Ok("0") => false,
-                        _ => crate::notification_view::reduced_motion(),
-                    }
-                } else {
-                    crate::notification_view::reduced_motion()
-                };
                 if reduced {
                     app.loading.start_handoff(attempt, Instant::now(), true);
                     crate::log::info(
@@ -335,8 +478,9 @@ pub(crate) fn handoff(
         return home;
     }
     window.request_animation_frame();
+    let captured = app.loading.snapshot.is_some();
     let outgoing = if let Some(snapshot) = &app.loading.snapshot {
-        snapshot.view(progress)
+        snapshot.view(progress, crate::home_palette(p).bg)
     } else {
         view(width, height, p, app, window, cx)
     };
@@ -345,14 +489,14 @@ pub(crate) fn handoff(
         .h(px(height))
         .relative()
         .bg(rgba(crate::home_palette(p).bg))
-        .child(home.opacity(progress))
+        .child(home.opacity(if captured { 1.0 } else { progress }))
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .child(outgoing)
-                .opacity(1.0 - progress),
+                .opacity(if captured { 1.0 } else { 1.0 - progress }),
         )
 }
 
@@ -636,7 +780,8 @@ pub(crate) fn view(
                                                 div()
                                                     .h_full()
                                                     .w(gpui::relative(
-                                                        f32::from(state.percent()) / 100.0,
+                                                        state.displayed_percent(Instant::now())
+                                                            / 100.0,
                                                     ))
                                                     .bg(rgba(p.accent)),
                                             ),
@@ -785,6 +930,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incoming_page_appears_on_the_shared_clock_without_moving_reduced_or_cancelled_views() {
+        let now = Instant::now();
+        let mut state = State::new();
+        assert_eq!(state.appearance_offset(now), 0.0);
+        let attempt = state.begin(now).unwrap();
+        state.finish(attempt, None, now);
+        assert!(state.ready);
+        assert_eq!(state.appearance_offset(now), 0.0);
+        state.presentation = Presentation::Capturing(now);
+        assert!(state.start_handoff(attempt, now, false));
+        for (ms, expected) in [
+            (0, 8.0),
+            (50, 6.0),
+            (100, 4.0),
+            (150, 2.0),
+            (200, 0.0),
+            (250, 0.0),
+        ] {
+            assert_eq!(
+                state.appearance_offset(now + Duration::from_millis(ms)),
+                expected
+            );
+        }
+        assert!(state.cancel_handoff());
+        assert!(state.ready);
+        assert_eq!(state.appearance_offset(now), 0.0);
+        state.presentation = Presentation::Capturing(now);
+        assert!(state.start_handoff(attempt, now, true));
+        for ms in [0, 30, 60, 120] {
+            assert_eq!(
+                state.appearance_offset(now + Duration::from_millis(ms)),
+                0.0
+            );
+        }
+        state.end_handoff();
+        let attempt = state.begin(now).unwrap();
+        state.finish(
+            attempt,
+            Some(DiagnosticError::new(DiagnosticCode::Internal, "test")),
+            now,
+        );
+        assert_eq!(state.appearance_offset(now), 0.0);
+    }
+
+    #[test]
+    fn verified_target_does_not_teleport_the_displayed_fill() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let attempt = state.begin(now).unwrap();
+        state.advance(attempt, Stage::Starting, now);
+        assert_eq!(state.percent(), 50);
+        assert_eq!(state.displayed_percent(now), 25.0);
+    }
+
+    #[test]
+    fn fill_retargets_from_current_freezes_on_failure_and_resets_on_retry() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let attempt = state.begin(now).unwrap();
+        state.advance(attempt, Stage::Starting, now);
+        let middle = now + motion::PROGRESS / 2;
+        assert_eq!(state.displayed_percent(middle), 37.5);
+        state.advance(attempt, Stage::ReadingStatus, middle);
+        assert_eq!(state.displayed_percent(middle), 37.5);
+        assert_eq!(
+            state.displayed_percent(middle + motion::PROGRESS / 2),
+            56.25
+        );
+        let failed = middle + motion::PROGRESS / 2;
+        state.finish(
+            attempt,
+            Some(DiagnosticError::new(DiagnosticCode::Internal, "test")),
+            failed,
+        );
+        assert_eq!(state.percent(), 75);
+        assert_eq!(
+            state.displayed_percent(failed + Duration::from_secs(10)),
+            56.25
+        );
+        let attempt = state.begin(failed).unwrap();
+        assert_eq!(state.displayed_percent(failed), 25.0);
+        state.finish(attempt, None, failed);
+        for ms in 0..=160 {
+            assert!(state.displayed_percent(failed + Duration::from_millis(ms)) <= 100.0);
+        }
+        assert_eq!(state.displayed_percent(failed + motion::PROGRESS), 100.0);
+    }
+
+    #[test]
+    fn handoff_uses_constant_rate_not_easing() {
+        let now = Instant::now();
+        let mut state = State::new();
+        state.presentation = Presentation::Handoff {
+            started: now,
+            reduced: false,
+        };
+        for (ms, expected) in [(0, 0.0), (50, 0.25), (100, 0.5), (150, 0.75), (200, 1.0)] {
+            assert_eq!(
+                state.handoff_progress(now + Duration::from_millis(ms)),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn late_capture_cannot_start_even_without_a_watchdog_render() {
         let now = Instant::now();
         let mut state = State::new();
@@ -836,14 +1086,16 @@ mod tests {
         assert!(state.ready);
         assert_eq!(state.percent(), 100);
         assert!(matches!(state.presentation, Presentation::Complete));
-        assert!(state.prepare_handoff(attempt));
-        assert!(!state.prepare_handoff(attempt));
+        assert!(!state.prepare_handoff(attempt, now));
+        let now = now + motion::PROGRESS;
+        assert!(state.prepare_handoff(attempt, now));
+        assert!(!state.prepare_handoff(attempt, now));
         assert!(state.start_handoff(attempt, now, false));
         assert_eq!(state.handoff_progress(now), Some(0.0));
         let mid = state
             .handoff_progress(now + Duration::from_millis(50))
             .unwrap();
-        assert!((0.77..0.78).contains(&mid));
+        assert_eq!(mid, 0.25);
         assert_eq!(
             state.handoff_progress(now + Duration::from_millis(200)),
             Some(1.0)
@@ -866,7 +1118,7 @@ mod tests {
         let mut state = State::new();
         let old = state.begin(now).unwrap();
         state.finish(old, None, now);
-        state.prepare_handoff(old);
+        state.prepare_handoff(old, now + motion::PROGRESS);
         let attempt = state.begin(now).unwrap();
         assert!(!state.start_handoff(old, now, false));
         assert!(matches!(state.presentation, Presentation::Loading));
@@ -875,10 +1127,10 @@ mod tests {
             Some(DiagnosticError::new(DiagnosticCode::Internal, "test")),
             now,
         );
-        assert!(!state.prepare_handoff(attempt));
+        assert!(!state.prepare_handoff(attempt, now + motion::PROGRESS));
         let attempt = state.begin(now).unwrap();
         state.finish(attempt, None, now);
-        state.prepare_handoff(attempt);
+        state.prepare_handoff(attempt, now + motion::PROGRESS);
         assert!(state.start_handoff(attempt, now, true));
         assert_eq!(
             state.handoff_progress(now + Duration::from_millis(120)),
@@ -925,9 +1177,9 @@ mod tests {
         assert_eq!(state.percent(), 25);
         assert_eq!(state.elapsed(now + Duration::from_secs(30)).as_secs(), 30);
         assert_eq!(state.percent(), 25);
-        state.advance(attempt, Stage::Starting);
+        state.advance(attempt, Stage::Starting, now);
         assert_eq!(state.percent(), 50);
-        state.advance(attempt, Stage::ReadingStatus);
+        state.advance(attempt, Stage::ReadingStatus, now);
         assert_eq!(state.percent(), 75);
         assert!(!state.ready);
         assert!(first_status(Ok(Response::Pong)).is_err());
@@ -942,16 +1194,16 @@ mod tests {
         let mut state = State::new();
         let old = state.begin(now).unwrap();
         assert!(state.begin(now).is_none());
-        state.advance(old, Stage::Starting);
+        state.advance(old, Stage::Starting, now);
         let failure = DiagnosticError::new(DiagnosticCode::RequestTimeout, "test timeout");
         assert!(state.finish(old, Some(failure.clone()), now + Duration::from_secs(2)));
-        state.advance(old, Stage::ReadingStatus);
+        state.advance(old, Stage::ReadingStatus, now);
         assert_eq!(state.percent(), 50);
         assert_eq!(state.elapsed(now + Duration::from_secs(99)).as_secs(), 2);
         let next = state.begin(now + Duration::from_secs(100)).unwrap();
         assert_eq!(state.percent(), 25);
         assert!(!state.finish(old, None, now));
-        state.advance(old, Stage::ReadingStatus);
+        state.advance(old, Stage::ReadingStatus, now);
         assert_eq!(state.percent(), 25);
         assert!(state.accepts(next));
         assert!(state.error.is_none());

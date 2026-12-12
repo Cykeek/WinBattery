@@ -21,7 +21,20 @@ pub(crate) const RADIUS_8: f32 = 8.0;
 pub(crate) const FONT_TEXT: &str = "Stack Sans Headline";
 pub(crate) const LINE_HEIGHT: f32 = 1.2;
 
+pub(crate) mod motion {
+    use std::time::Duration;
+
+    pub(crate) const PROGRESS: Duration = Duration::from_millis(160);
+    pub(crate) const TRANSITION: Duration = Duration::from_millis(200);
+    pub(crate) const REDUCED: Duration = Duration::from_millis(120);
+
+    pub(crate) fn duration(reduced: bool) -> Duration {
+        if reduced { REDUCED } else { TRANSITION }
+    }
+}
+
 pub(crate) mod startup {
+    pub(crate) const STARTUP_RISE: f32 = 8.0;
     pub(crate) const TRACKING: f32 = 0.02;
     pub(crate) const BASELINE_ADJUSTMENT: f32 = 1.0;
     pub(crate) const WIDTH: f32 = 400.0;
