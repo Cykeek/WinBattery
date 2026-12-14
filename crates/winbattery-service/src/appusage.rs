@@ -78,7 +78,7 @@ impl AppUsageTracker {
             self.last_percent = None;
             return;
         };
-        if !state.percent_known || state.percent > 100 {
+        if !state.percent_known || state.percent > 100 || state.ac_online || !state.discharging {
             self.last_percent = None;
             return;
         }
@@ -86,7 +86,7 @@ impl AppUsageTracker {
             .or(state.full_charge_mwh)
             .filter(|mwh| *mwh > 0);
         if let Some(prev) = self.last_percent {
-            if !state.ac_online && state.discharging && prev > state.percent {
+            if prev > state.percent {
                 if let Some(capacity) = capacity {
                     let dropped = f64::from(prev - state.percent) / 100.0;
                     self.drain_mwh += dropped * f64::from(capacity);
@@ -214,6 +214,24 @@ mod tests {
         state.discharging = discharging;
         state.full_charge_mwh = capacity;
         state
+    }
+
+    #[test]
+    fn drain_restarts_after_non_discharging_or_missing_readings() {
+        for gap in [
+            Some(state(95, true, false, Some(50_000))),
+            Some(state(95, false, false, Some(50_000))),
+            None,
+            Some(ChargeState::unknown(1_000)),
+        ] {
+            let mut tracker = AppUsageTracker::new(0);
+            tracker.sample_drain(Some(&state(100, false, true, Some(50_000))), None);
+            tracker.sample_drain(gap.as_ref(), None);
+            tracker.sample_drain(Some(&state(90, false, true, Some(50_000))), None);
+            assert_eq!(tracker.drain_mwh, 0.0, "gap={gap:?}");
+            tracker.sample_drain(Some(&state(89, false, true, Some(50_000))), None);
+            assert_eq!(tracker.drain_mwh, 500.0, "gap={gap:?}");
+        }
     }
 
     #[test]
