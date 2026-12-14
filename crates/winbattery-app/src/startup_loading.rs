@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::tokens::motion;
+use crate::motion;
 use winbattery_core::error_codes::{DiagnosticCode, DiagnosticError};
 use winbattery_core::ipc::{Response, StatusSnapshot};
 
@@ -24,10 +24,12 @@ pub(crate) struct State {
     fill_from: f32,
     fill_to: f32,
     fill_at: Instant,
+    fill_slope: f32,
     stage: Stage,
     pub(crate) error: Option<DiagnosticError>,
     pub(crate) ready: bool,
     presentation: Presentation,
+    context: Option<PresentationContext>,
     snapshot: Option<crate::startup_snapshot::Snapshot>,
 }
 
@@ -37,6 +39,14 @@ enum Presentation {
     Capturing(Instant),
     Handoff { started: Instant, reduced: bool },
     Home,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PresentationContext {
+    size: (f32, f32),
+    scale: f32,
+    dark: bool,
+    reduced: bool,
 }
 
 impl State {
@@ -51,10 +61,12 @@ impl State {
             fill_from: 25.0,
             fill_to: 25.0,
             fill_at: now,
+            fill_slope: 0.4,
             stage: Stage::Checking,
             error: None,
             ready: false,
             presentation: Presentation::Loading,
+            context: None,
             snapshot: None,
         }
     }
@@ -71,6 +83,7 @@ impl State {
         self.fill_from = 25.0;
         self.fill_to = 25.0;
         self.fill_at = now;
+        self.fill_slope = 0.4;
         self.stage = Stage::Checking;
         self.error = None;
         self.ready = false;
@@ -120,6 +133,82 @@ impl State {
         self.completed * 25
     }
 
+    fn labels(&self) -> (&'static str, &'static str, &'static str) {
+        let reading_status = self.completed >= 3
+            && self.error.as_ref().is_some_and(|error| {
+                !matches!(
+                    error.code,
+                    DiagnosticCode::ServiceImage
+                        | DiagnosticCode::ServiceRegistration
+                        | DiagnosticCode::ServiceStart
+                        | DiagnosticCode::ServiceRestart
+                )
+            });
+        let denied = self.error.as_ref().is_some_and(|error| {
+            matches!(
+                error.code,
+                DiagnosticCode::ServiceImage
+                    | DiagnosticCode::ServiceRegistration
+                    | DiagnosticCode::ServiceStart
+                    | DiagnosticCode::ServiceRestart
+            ) && (error.message.contains("requires the elevated app")
+                || error.message.contains("(os error 5)")
+                || error.message.contains("FAILED 5:"))
+        });
+        let (operation, service) = if denied {
+            ("Service setup was denied.", "Access denied")
+        } else if let Some(error) = &self.error {
+            match error.code {
+                DiagnosticCode::ServiceImage | DiagnosticCode::ServiceRegistration => {
+                    ("Service setup could not finish.", "Unavailable")
+                }
+                DiagnosticCode::ServiceStart | DiagnosticCode::ServiceRestart => {
+                    ("The service could not start.", "Not running")
+                }
+                DiagnosticCode::ProtocolMismatch
+                | DiagnosticCode::InvalidResponse
+                | DiagnosticCode::MissingStatus => (
+                    if reading_status {
+                        "The first service status could not be read."
+                    } else {
+                        "The service response could not be read."
+                    },
+                    if reading_status {
+                        "Connected"
+                    } else {
+                        "Unavailable"
+                    },
+                ),
+                _ => (
+                    if reading_status {
+                        "The first service status could not be read."
+                    } else {
+                        "The service did not respond."
+                    },
+                    "Not responding",
+                ),
+            }
+        } else if self.ready {
+            ("Ready.", "Connected")
+        } else {
+            match self.stage {
+                Stage::Checking => ("Checking the service…", "Checking"),
+                Stage::Preparing => ("Preparing the service…", "Preparing"),
+                Stage::Starting => ("Starting the service…", "Starting"),
+                Stage::Waiting => ("Waiting for the service to respond…", "Waiting"),
+                Stage::ReadingStatus => ("Reading the first status…", "Connected"),
+            }
+        };
+        let detail = if denied {
+            "Administrator privileges are required for service setup."
+        } else if reading_status {
+            "First status is unavailable."
+        } else {
+            "Service is not available"
+        };
+        (operation, service, detail)
+    }
+
     fn displayed_percent(&self, now: Instant) -> f32 {
         let progress = (self
             .finished
@@ -129,13 +218,23 @@ impl State {
             .as_secs_f32()
             / motion::PROGRESS.as_secs_f32())
         .clamp(0.0, 1.0);
-        self.fill_from + (self.fill_to - self.fill_from) * progress
+        self.fill_from
+            + (self.fill_to - self.fill_from) * motion::progress(progress, self.fill_slope).0
     }
 
     fn retarget_fill(&mut self, now: Instant) {
         let target = f32::from(self.percent());
         if self.fill_to != target {
-            self.fill_from = self.displayed_percent(now);
+            let elapsed = now.saturating_duration_since(self.fill_at).as_secs_f32()
+                / motion::PROGRESS.as_secs_f32();
+            let current = self.displayed_percent(now);
+            self.fill_slope = if self.fill_from != self.fill_to && elapsed < 1.0 {
+                motion::progress(elapsed, self.fill_slope).1 * (self.fill_to - self.fill_from)
+                    / (target - current)
+            } else {
+                0.4
+            };
+            self.fill_from = current;
             self.fill_to = target;
             self.fill_at = now;
         }
@@ -186,41 +285,40 @@ impl State {
 
     fn handoff_progress(&self, now: Instant) -> Option<f32> {
         match self.presentation {
-            Presentation::Handoff { started, reduced } => Some(
-                (now.saturating_duration_since(started).as_secs_f32()
-                    / motion::duration(reduced).as_secs_f32())
-                .clamp(0.0, 1.0),
-            ),
+            Presentation::Handoff { started, reduced } => Some(motion::ease(
+                now.saturating_duration_since(started).as_secs_f32()
+                    / motion::duration(motion::REVEAL, reduced).as_secs_f32(),
+                motion::FADE,
+                reduced,
+            )),
             _ => None,
         }
     }
 
-    fn appearance_offset(&self, now: Instant) -> f32 {
-        if matches!(
-            self.presentation,
-            Presentation::Handoff { reduced: false, .. }
-        ) {
-            (1.0 - self.handoff_progress(now).unwrap_or(1.0)) * crate::tokens::startup::STARTUP_RISE
-        } else {
-            0.0
+    pub(crate) fn entrance(&self, now: Instant) -> motion::Entrance {
+        match self.presentation {
+            Presentation::Handoff { started, reduced } => {
+                motion::Entrance::new(started, now, reduced)
+            }
+            _ => motion::Entrance::default(),
         }
     }
 
-    pub(crate) fn appear(&self, child: gpui::Div, window: &gpui::Window) -> impl gpui::IntoElement {
-        Appearance {
-            child: Some(child),
-            offset: if self.snapshot.as_ref().is_some_and(|snapshot| {
-                !snapshot.matches_size(crate::client_size(window).unwrap_or_default())
-            }) {
-                0.0
-            } else {
-                self.appearance_offset(Instant::now())
-            },
-        }
+    fn update_context(&mut self, context: PresentationContext, home: bool) -> bool {
+        let changed = self
+            .context
+            .replace(context)
+            .is_some_and(|previous| previous != context);
+        (!home || changed) && self.cancel_handoff()
     }
 
     pub(crate) fn end_handoff(&mut self) {
         self.presentation = Presentation::Home;
+    }
+
+    fn handoff_finished(&self, now: Instant) -> bool {
+        matches!(self.presentation, Presentation::Handoff { started, reduced }
+            if now.saturating_duration_since(started) >= motion::duration(motion::APPEAR, reduced))
     }
 
     pub(crate) fn cancel_handoff(&mut self) -> bool {
@@ -245,90 +343,28 @@ impl State {
     }
 }
 
-struct Appearance {
-    child: Option<gpui::Div>,
-    offset: f32,
-}
-
-impl gpui::IntoElement for Appearance {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl gpui::Element for Appearance {
-    type RequestLayoutState = gpui::AnyElement;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut gpui::Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        use gpui::IntoElement;
-        let mut child = self.child.take().unwrap().into_any_element();
-        let layout = child.request_layout(window, cx);
-        (layout, child)
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        _: gpui::Bounds<gpui::Pixels>,
-        child: &mut Self::RequestLayoutState,
-        window: &mut gpui::Window,
-        cx: &mut gpui::App,
-    ) {
-        window.with_element_offset(
-            gpui::point(gpui::px(0.0), gpui::px(self.offset)),
-            |window| {
-                child.prepaint(window, cx);
-            },
-        );
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        _: gpui::Bounds<gpui::Pixels>,
-        child: &mut Self::RequestLayoutState,
-        _: &mut (),
-        window: &mut gpui::Window,
-        cx: &mut gpui::App,
-    ) {
-        child.paint(window, cx);
-    }
-}
-
 pub(crate) fn tick(
     app: &mut crate::WinBattery,
+    dark: bool,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<crate::WinBattery>,
 ) {
     let now = Instant::now();
-    let reduced = if cfg!(feature = "dev-logs") && crate::client::private_capture() {
-        match std::env::var("BG_STARTUP_REDUCED_MOTION").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => crate::notification_view::reduced_motion(),
-        }
-    } else {
-        crate::notification_view::reduced_motion()
-    };
+    let reduced = motion::reduced_motion();
+    if app.loading.update_context(
+        PresentationContext {
+            size: crate::client_size(window).unwrap_or_default(),
+            scale: window.scale_factor(),
+            dark,
+            reduced,
+        },
+        app.page == crate::Page::Home,
+    ) {
+        crate::log::info(
+            "app.startup_presentation_changed",
+            "presentation changed; entrance settled without replay",
+        );
+    }
     if reduced {
         app.loading.fill_from = app.loading.fill_to;
     }
@@ -338,7 +374,10 @@ pub(crate) fn tick(
     {
         window.request_animation_frame();
     }
-    if matches!(app.loading.presentation, Presentation::Loading) {
+    if matches!(
+        app.loading.presentation,
+        Presentation::Loading | Presentation::Home
+    ) {
         app.loading.release_snapshot(window);
     }
     if matches!(app.loading.presentation, Presentation::Complete) {
@@ -417,7 +456,7 @@ pub(crate) fn tick(
                                 crate::log::detailed(
                                     winbattery_core::devlog::Level::Info,
                                     "app.startup_handoff",
-                                    "200ms captured-content blur handoff",
+                                    "1000ms blur reveal with 1800ms visualization wake",
                                     None,
                                     Some(started.elapsed().as_millis() as u64),
                                     Some("blur"),
@@ -465,10 +504,11 @@ pub(crate) fn handoff(
         app.loading.end_handoff();
         app.loading.release_snapshot(window);
     }
-    let Some(progress) = app.loading.handoff_progress(Instant::now()) else {
+    let now = Instant::now();
+    let Some(progress) = app.loading.handoff_progress(now) else {
         return home;
     };
-    if progress >= 1.0 {
+    if app.loading.handoff_finished(now) {
         app.loading.end_handoff();
         app.loading.release_snapshot(window);
         crate::log::info(
@@ -478,6 +518,17 @@ pub(crate) fn handoff(
         return home;
     }
     window.request_animation_frame();
+    if progress >= 1.0 {
+        if let Some(snapshot) = &mut app.loading.snapshot {
+            if snapshot.release_images(window) {
+                crate::log::info(
+                    "app.startup_reveal_finished",
+                    "loader and blur released; Home continues settling",
+                );
+            }
+        }
+        return home;
+    }
     let captured = app.loading.snapshot.is_some();
     let outgoing = if let Some(snapshot) = &app.loading.snapshot {
         snapshot.view(progress, crate::home_palette(p).bg)
@@ -538,50 +589,7 @@ pub(crate) fn view(
     }
     let state = &app.loading;
     let failed = state.error.is_some();
-    let denied = state.error.as_ref().is_some_and(|error| {
-        matches!(
-            error.code,
-            DiagnosticCode::ServiceImage
-                | DiagnosticCode::ServiceRegistration
-                | DiagnosticCode::ServiceStart
-                | DiagnosticCode::ServiceRestart
-        ) && (error.message.contains("requires the elevated app")
-            || error.message.contains("(os error 5)")
-            || error.message.contains("FAILED 5:"))
-    });
-    let (operation, service) = if denied {
-        ("Service setup was denied.", "Access denied")
-    } else if let Some(error) = &state.error {
-        match error.code {
-            DiagnosticCode::ServiceImage | DiagnosticCode::ServiceRegistration => {
-                ("Service setup could not finish.", "Unavailable")
-            }
-            DiagnosticCode::ServiceStart | DiagnosticCode::ServiceRestart => {
-                ("The service could not start.", "Not running")
-            }
-            DiagnosticCode::ProtocolMismatch
-            | DiagnosticCode::InvalidResponse
-            | DiagnosticCode::MissingStatus => (
-                "The first service status could not be read.",
-                if state.completed >= 3 {
-                    "Connected"
-                } else {
-                    "Unavailable"
-                },
-            ),
-            _ => ("The service did not respond.", "Not responding"),
-        }
-    } else if state.ready {
-        ("Ready.", "Connected")
-    } else {
-        match state.stage {
-            Stage::Checking => ("Checking the service…", "Checking"),
-            Stage::Preparing => ("Preparing the service…", "Preparing"),
-            Stage::Starting => ("Starting the service…", "Starting"),
-            Stage::Waiting => ("Waiting for the service to respond…", "Waiting"),
-            Stage::ReadingStatus => ("Reading the first status…", "Connected"),
-        }
-    };
+    let (operation, service, detail) = state.labels();
     let content_width = (width - tokens::SPACING_40).clamp(1.0, t::WIDTH);
     let content_height = if failed {
         t::FAILURE_HEIGHT
@@ -814,19 +822,10 @@ pub(crate) fn view(
                         )
                         .when(failed, |this| {
                             this.child(
-                                label_text(
-                                    if denied {
-                                        "Administrator privileges are required for service setup."
-                                    } else {
-                                        "Service is not available"
-                                    },
-                                    t::BODY,
-                                    false,
-                                    window,
-                                )
-                                .text_color(rgba(p.muted))
-                                .w_full()
-                                .text_center(),
+                                label_text(detail, t::BODY, false, window)
+                                    .text_color(rgba(p.muted))
+                                    .w_full()
+                                    .text_center(),
                             )
                             .child(
                                 div()
@@ -930,38 +929,219 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_takes_twelve_hundred_ms_and_retarget_keeps_velocity() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let attempt = state.begin(now).unwrap();
+        state.advance(attempt, Stage::Starting, now);
+        let middle = now + Duration::from_millis(600);
+        let value = state.displayed_percent(middle);
+        assert!(value > 25.0 && value < 50.0);
+        let step = Duration::from_millis(1);
+        let before = (value - state.displayed_percent(middle - step)) / step.as_secs_f32();
+        state.advance(attempt, Stage::ReadingStatus, middle);
+        assert_eq!(state.displayed_percent(middle), value);
+        let after = (state.displayed_percent(middle + step) - value) / step.as_secs_f32();
+        assert!(
+            (before - after).abs() < 0.15,
+            "velocity {before} vs {after}"
+        );
+        assert_eq!(
+            state.displayed_percent(middle + Duration::from_millis(1200)),
+            75.0
+        );
+    }
+
+    #[test]
+    fn home_settles_after_loader_finishes_on_one_start() {
+        let now = Instant::now();
+        let mut state = State::new();
+        state.presentation = Presentation::Handoff {
+            started: now,
+            reduced: false,
+        };
+        assert!(
+            state
+                .handoff_progress(now + Duration::from_millis(500))
+                .unwrap()
+                < 1.0
+        );
+        assert_eq!(
+            state.handoff_progress(now + Duration::from_millis(1000)),
+            Some(1.0)
+        );
+        assert!(
+            state
+                .entrance(now + Duration::from_millis(1000))
+                .fraction(motion::BATTERY)
+                < 1.0
+        );
+        assert!(!state.handoff_finished(now + Duration::from_millis(1000)));
+        assert!(state.handoff_finished(now + Duration::from_millis(1800)));
+        assert_eq!(
+            state
+                .entrance(now + Duration::from_millis(1800))
+                .fraction(motion::BATTERY),
+            1.0
+        );
+    }
+
+    #[test]
+    fn internal_visualizations_keep_the_shared_clock_until_eighteen_hundred_ms() {
+        let now = Instant::now();
+        let mut state = State::new();
+        state.presentation = Presentation::Handoff {
+            started: now,
+            reduced: false,
+        };
+        assert!(!state.handoff_finished(now + Duration::from_millis(1799)));
+        assert!(state.handoff_finished(now + Duration::from_millis(1800)));
+    }
+
+    #[test]
+    fn rapid_progress_updates_merge_without_stopping_or_queuing() {
+        for gap in [0, 1, 16, 100, 1199] {
+            let now = Instant::now();
+            let mut state = State::new();
+            let attempt = state.begin(now).unwrap();
+            state.advance(attempt, Stage::Starting, now);
+            let mut at = now + Duration::from_millis(gap);
+            for stage in [Some(Stage::ReadingStatus), None] {
+                let current = state.displayed_percent(at);
+                let elapsed =
+                    at.duration_since(state.fill_at).as_secs_f32() / motion::PROGRESS.as_secs_f32();
+                let velocity = motion::progress(elapsed, state.fill_slope).1
+                    * (state.fill_to - state.fill_from);
+                if let Some(stage) = stage {
+                    state.advance(attempt, stage, at);
+                } else {
+                    assert!(state.finish(attempt, None, at));
+                }
+                assert_eq!(state.displayed_percent(at), current);
+                let retargeted =
+                    motion::progress(0.0, state.fill_slope).1 * (state.fill_to - state.fill_from);
+                assert!((velocity - retargeted).abs() < 0.0001);
+                let mut previous = current;
+                for ms in 0..=1200 {
+                    let value = state.displayed_percent(at + Duration::from_millis(ms));
+                    assert!(value >= previous && value <= state.fill_to);
+                    previous = value;
+                }
+                assert_eq!(previous, state.fill_to);
+                at += Duration::from_millis(1);
+            }
+            assert!(state.ready);
+            assert!(state.prepare_handoff(attempt, at + motion::PROGRESS));
+        }
+    }
+
+    #[test]
+    fn navigation_or_changed_presentation_settles_every_card_without_replay() {
+        let now = Instant::now();
+        let context = PresentationContext {
+            size: (980.0, 560.0),
+            scale: 1.0,
+            dark: true,
+            reduced: false,
+        };
+        for (next, home) in [
+            (context, false),
+            (
+                PresentationContext {
+                    size: (1000.0, 560.0),
+                    ..context
+                },
+                true,
+            ),
+            (
+                PresentationContext {
+                    scale: 2.0,
+                    ..context
+                },
+                true,
+            ),
+            (
+                PresentationContext {
+                    dark: false,
+                    ..context
+                },
+                true,
+            ),
+            (
+                PresentationContext {
+                    reduced: true,
+                    ..context
+                },
+                true,
+            ),
+        ] {
+            let mut state = State::new();
+            state.ready = true;
+            state.presentation = Presentation::Handoff {
+                started: now,
+                reduced: false,
+            };
+            assert!(!state.update_context(context, true));
+            assert!(!state.update_context(context, true));
+            assert!(state.update_context(next, home));
+            assert!(state.ready);
+            for beat in [
+                motion::BATTERY,
+                motion::HEALTH,
+                motion::USAGE,
+                motion::RATE,
+                motion::ROUTINE,
+            ] {
+                assert_eq!(state.entrance(now).fraction(beat), 1.0);
+            }
+            assert!(!state.update_context(context, true));
+            assert_eq!(state.entrance(now).fraction(motion::BATTERY), 1.0);
+        }
+    }
+
+    #[test]
+    fn first_load_visualizations_start_empty() {
+        let now = Instant::now();
+        let mut state = State::new();
+        state.presentation = Presentation::Handoff {
+            started: now,
+            reduced: false,
+        };
+        assert_eq!(state.entrance(now).fraction(motion::BATTERY), 0.0);
+        assert_eq!(state.entrance(now).fraction(motion::HEALTH), 0.0);
+    }
+
+    #[test]
     fn incoming_page_appears_on_the_shared_clock_without_moving_reduced_or_cancelled_views() {
         let now = Instant::now();
         let mut state = State::new();
-        assert_eq!(state.appearance_offset(now), 0.0);
+        assert_eq!(state.entrance(now).fraction(motion::BATTERY), 1.0);
         let attempt = state.begin(now).unwrap();
         state.finish(attempt, None, now);
         assert!(state.ready);
-        assert_eq!(state.appearance_offset(now), 0.0);
+        assert_eq!(state.entrance(now).fraction(motion::BATTERY), 1.0);
         state.presentation = Presentation::Capturing(now);
         assert!(state.start_handoff(attempt, now, false));
-        for (ms, expected) in [
-            (0, 8.0),
-            (50, 6.0),
-            (100, 4.0),
-            (150, 2.0),
-            (200, 0.0),
-            (250, 0.0),
-        ] {
-            assert_eq!(
-                state.appearance_offset(now + Duration::from_millis(ms)),
-                expected
-            );
+        let mut previous = 0.0;
+        for ms in 0..=1800 {
+            let fraction = state
+                .entrance(now + Duration::from_millis(ms))
+                .fraction(motion::BATTERY);
+            assert!(fraction >= previous && (0.0..=1.0).contains(&fraction));
+            previous = fraction;
         }
+        assert_eq!(previous, 1.0);
         assert!(state.cancel_handoff());
         assert!(state.ready);
-        assert_eq!(state.appearance_offset(now), 0.0);
+        assert_eq!(state.entrance(now).fraction(motion::BATTERY), 1.0);
         state.presentation = Presentation::Capturing(now);
         assert!(state.start_handoff(attempt, now, true));
         for ms in [0, 30, 60, 120] {
             assert_eq!(
-                state.appearance_offset(now + Duration::from_millis(ms)),
-                0.0
+                state
+                    .entrance(now + Duration::from_millis(ms))
+                    .fraction(motion::BATTERY),
+                1.0
             );
         }
         state.end_handoff();
@@ -971,7 +1151,7 @@ mod tests {
             Some(DiagnosticError::new(DiagnosticCode::Internal, "test")),
             now,
         );
-        assert_eq!(state.appearance_offset(now), 0.0);
+        assert_eq!(state.entrance(now).fraction(motion::BATTERY), 1.0);
     }
 
     #[test]
@@ -991,14 +1171,13 @@ mod tests {
         let attempt = state.begin(now).unwrap();
         state.advance(attempt, Stage::Starting, now);
         let middle = now + motion::PROGRESS / 2;
-        assert_eq!(state.displayed_percent(middle), 37.5);
+        let current = state.displayed_percent(middle);
+        assert!((current - 45.060085).abs() < 0.0001);
         state.advance(attempt, Stage::ReadingStatus, middle);
-        assert_eq!(state.displayed_percent(middle), 37.5);
-        assert_eq!(
-            state.displayed_percent(middle + motion::PROGRESS / 2),
-            56.25
-        );
+        assert_eq!(state.displayed_percent(middle), current);
         let failed = middle + motion::PROGRESS / 2;
+        let frozen = state.displayed_percent(failed);
+        assert!(frozen > current && frozen < 75.0);
         state.finish(
             attempt,
             Some(DiagnosticError::new(DiagnosticCode::Internal, "test")),
@@ -1007,30 +1186,30 @@ mod tests {
         assert_eq!(state.percent(), 75);
         assert_eq!(
             state.displayed_percent(failed + Duration::from_secs(10)),
-            56.25
+            frozen
         );
         let attempt = state.begin(failed).unwrap();
         assert_eq!(state.displayed_percent(failed), 25.0);
         state.finish(attempt, None, failed);
-        for ms in 0..=160 {
+        for ms in 0..=1200 {
             assert!(state.displayed_percent(failed + Duration::from_millis(ms)) <= 100.0);
         }
         assert_eq!(state.displayed_percent(failed + motion::PROGRESS), 100.0);
     }
 
     #[test]
-    fn handoff_uses_constant_rate_not_easing() {
+    fn handoff_uses_approved_easing_and_reveal_duration() {
         let now = Instant::now();
         let mut state = State::new();
         state.presentation = Presentation::Handoff {
             started: now,
             reduced: false,
         };
-        for (ms, expected) in [(0, 0.0), (50, 0.25), (100, 0.5), (150, 0.75), (200, 1.0)] {
-            assert_eq!(
-                state.handoff_progress(now + Duration::from_millis(ms)),
-                Some(expected)
-            );
+        for (ms, expected) in [(0, 0.0), (500, 0.7755613), (1000, 1.0), (1500, 1.0)] {
+            let actual = state
+                .handoff_progress(now + Duration::from_millis(ms))
+                .unwrap();
+            assert!((actual - expected).abs() < 0.00001);
         }
     }
 
@@ -1093,11 +1272,11 @@ mod tests {
         assert!(state.start_handoff(attempt, now, false));
         assert_eq!(state.handoff_progress(now), Some(0.0));
         let mid = state
-            .handoff_progress(now + Duration::from_millis(50))
+            .handoff_progress(now + Duration::from_millis(500))
             .unwrap();
-        assert_eq!(mid, 0.25);
+        assert!((mid - 0.7755613).abs() < 0.00001);
         assert_eq!(
-            state.handoff_progress(now + Duration::from_millis(200)),
+            state.handoff_progress(now + Duration::from_millis(1000)),
             Some(1.0)
         );
         state.end_handoff();
@@ -1138,6 +1317,137 @@ mod tests {
         );
         state.end_handoff();
         assert!(!state.start_handoff(attempt, now, true));
+    }
+
+    #[test]
+    fn failure_labels_follow_verified_startup_checks() {
+        for &code in DiagnosticCode::ALL {
+            if matches!(
+                code,
+                DiagnosticCode::ServiceImage
+                    | DiagnosticCode::ServiceRegistration
+                    | DiagnosticCode::ServiceStart
+                    | DiagnosticCode::ServiceRestart
+            ) {
+                continue;
+            }
+            let response_failed = matches!(
+                code,
+                DiagnosticCode::ProtocolMismatch
+                    | DiagnosticCode::InvalidResponse
+                    | DiagnosticCode::MissingStatus
+            );
+            for stage in [Stage::Starting, Stage::ReadingStatus] {
+                let now = Instant::now();
+                let mut state = State::new();
+                let attempt = state.begin(now).unwrap();
+                state.advance(attempt, stage, now);
+                state.finish(
+                    attempt,
+                    Some(DiagnosticError::new(code, "private diagnostic detail")),
+                    now,
+                );
+                let expected = if stage == Stage::ReadingStatus {
+                    (
+                        "The first service status could not be read.",
+                        if response_failed {
+                            "Connected"
+                        } else {
+                            "Not responding"
+                        },
+                        "First status is unavailable.",
+                    )
+                } else if response_failed {
+                    (
+                        "The service response could not be read.",
+                        "Unavailable",
+                        "Service is not available",
+                    )
+                } else {
+                    (
+                        "The service did not respond.",
+                        "Not responding",
+                        "Service is not available",
+                    )
+                };
+                assert_eq!(state.labels(), expected, "{code:?}, {stage:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn setup_failure_labels_keep_specific_errors_and_permission_guidance() {
+        for (code, operation, service) in [
+            (
+                DiagnosticCode::ServiceImage,
+                "Service setup could not finish.",
+                "Unavailable",
+            ),
+            (
+                DiagnosticCode::ServiceRegistration,
+                "Service setup could not finish.",
+                "Unavailable",
+            ),
+            (
+                DiagnosticCode::ServiceStart,
+                "The service could not start.",
+                "Not running",
+            ),
+            (
+                DiagnosticCode::ServiceRestart,
+                "The service could not start.",
+                "Not running",
+            ),
+        ] {
+            for message in [
+                "setup failed",
+                "requires the elevated app",
+                "(os error 5)",
+                "FAILED 5:",
+            ] {
+                let mut state = State::new();
+                state.error = Some(DiagnosticError::new(code, message));
+                let expected = if message == "setup failed" {
+                    (operation, service, "Service is not available")
+                } else {
+                    (
+                        "Service setup was denied.",
+                        "Access denied",
+                        "Administrator privileges are required for service setup.",
+                    )
+                };
+                assert_eq!(state.labels(), expected, "{code:?}, {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn loading_labels_follow_backend_stages_and_ready_state() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let attempt = state.begin(now).unwrap();
+        for (stage, operation, service) in [
+            (Stage::Checking, "Checking the service…", "Checking"),
+            (Stage::Preparing, "Preparing the service…", "Preparing"),
+            (Stage::Starting, "Starting the service…", "Starting"),
+            (
+                Stage::Waiting,
+                "Waiting for the service to respond…",
+                "Waiting",
+            ),
+            (
+                Stage::ReadingStatus,
+                "Reading the first status…",
+                "Connected",
+            ),
+        ] {
+            state.advance(attempt, stage, now);
+            let labels = state.labels();
+            assert_eq!((labels.0, labels.1), (operation, service));
+        }
+        state.finish(attempt, None, now);
+        let labels = state.labels();
+        assert_eq!((labels.0, labels.1), ("Ready.", "Connected"));
     }
 
     #[test]

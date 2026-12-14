@@ -16,9 +16,9 @@ const WIDTH: f32 = 415.0;
 const PADDING: f32 = 21.0;
 const INSET: f32 = 12.0;
 const STACK_OFFSET: f32 = 12.0;
-use crate::tokens::motion;
+use crate::motion;
 
-const MOTION: Duration = motion::TRANSITION;
+const MOTION: Duration = motion::NOTICE_ENTER;
 
 #[derive(Clone, Copy)]
 struct AlertLayout {
@@ -110,9 +110,11 @@ impl ExitFade {
     fn sample(&mut self, now: Instant, reduced: bool) -> f32 {
         let opacity = self.from
             * (1.0
-                - easing(
+                - motion::ease(
                     now.saturating_duration_since(self.at).as_secs_f32()
-                        / motion::duration(self.reduced).as_secs_f32(),
+                        / motion::duration(motion::NOTICE_EXIT, self.reduced).as_secs_f32(),
+                    motion::FADE,
+                    self.reduced,
                 ));
         if self.reduced != reduced {
             self.from = opacity;
@@ -146,8 +148,8 @@ impl NoticeExit {
 
     pub(crate) fn active(&self) -> bool {
         self.fade.borrow().as_ref().map_or_else(
-            || self.at.elapsed() < MOTION,
-            |fade| fade.at.elapsed() < motion::duration(fade.reduced),
+            || self.at.elapsed() < motion::NOTICE_EXIT,
+            |fade| fade.at.elapsed() < motion::duration(motion::NOTICE_EXIT, fade.reduced),
         )
     }
 }
@@ -594,7 +596,7 @@ impl WinBattery {
         let expanded = self.notification_hovered
             || !self.notification_hovered_cards.is_empty()
             || self.notification_focused;
-        let reduced = reduced_motion();
+        let reduced = motion::reduced_motion();
         let tab = crate::TAB_STOP.load(std::sync::atomic::Ordering::Relaxed);
         let heights: Vec<f32> = items
             .iter()
@@ -781,9 +783,12 @@ impl WinBattery {
                             .top(
                                 painted.bounds.origin.y - clip.origin.y
                                     + px((if reduced { 0.0 } else { INSET })
-                                        * easing(
+                                        * motion::ease(
                                             exit.at.elapsed().as_secs_f32()
-                                                / motion::duration(reduced).as_secs_f32(),
+                                                / motion::duration(motion::NOTICE_EXIT, reduced)
+                                                    .as_secs_f32(),
+                                            motion::FADE,
+                                            reduced,
                                         )),
                             )
                             .w(painted.bounds.size.width)
@@ -875,22 +880,6 @@ impl WinBattery {
     }
 }
 
-pub(crate) fn reduced_motion() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    };
-    let mut enabled = 0i32;
-    let result = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut enabled as *mut i32).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    result.is_err() || enabled == 0
-}
-
 struct NoticeMotion {
     id: ElementId,
     child: Option<Div>,
@@ -911,17 +900,15 @@ struct Position {
     scrollable: bool,
 }
 
-pub(crate) fn easing(t: f32) -> f32 {
-    t.clamp(0.0, 1.0)
-}
-
 impl Position {
     fn opacity(&self, now: Instant) -> f32 {
         self.opacity_from
             + (1.0 - self.opacity_from)
-                * easing(
+                * motion::ease(
                     now.saturating_duration_since(self.opacity_at).as_secs_f32()
                         / self.duration.as_secs_f32(),
+                    motion::APPEARANCE,
+                    self.reduced,
                 )
     }
 
@@ -933,14 +920,17 @@ impl Position {
         now: Instant,
     ) -> (f32, f32, bool) {
         let opacity = self.opacity(now);
-        let progress = easing(
-            now.saturating_duration_since(self.changed_at).as_secs_f32() / MOTION.as_secs_f32(),
+        let progress = motion::ease(
+            now.saturating_duration_since(self.changed_at).as_secs_f32()
+                / motion::NOTICE_MOVE.as_secs_f32(),
+            motion::REPOSITION,
+            self.reduced,
         );
         let current = self.from + (self.to - self.from) * progress;
         if reduced != self.reduced {
             self.opacity_from = opacity;
             self.opacity_at = now;
-            self.duration = motion::duration(reduced);
+            self.duration = motion::duration(MOTION, reduced);
         }
         if target != self.to || scrollable != self.scrollable || reduced != self.reduced {
             self.from = if reduced || scrollable || self.scrollable {
@@ -953,8 +943,11 @@ impl Position {
         }
         self.reduced = reduced;
         self.scrollable = scrollable;
-        let progress = easing(
-            now.saturating_duration_since(self.changed_at).as_secs_f32() / MOTION.as_secs_f32(),
+        let progress = motion::ease(
+            now.saturating_duration_since(self.changed_at).as_secs_f32()
+                / motion::NOTICE_MOVE.as_secs_f32(),
+            motion::REPOSITION,
+            self.reduced,
         );
         let y = self.from + (self.to - self.from) * progress;
         (
@@ -997,7 +990,7 @@ impl Element for NoticeMotion {
             changed_at: now,
             opacity_from: 0.0,
             opacity_at: appeared,
-            duration: motion::duration(self.reduced),
+            duration: motion::duration(MOTION, self.reduced),
             reduced: self.reduced,
             scrollable: self.scrollable,
         });
@@ -1053,6 +1046,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_entry_and_exit_have_time_to_settle() {
+        let now = Instant::now();
+        let state = Position {
+            from: 0.0,
+            to: -100.0,
+            changed_at: now,
+            opacity_from: 0.0,
+            opacity_at: now,
+            duration: MOTION,
+            reduced: false,
+            scrollable: false,
+        };
+        let middle = state.opacity(now + Duration::from_millis(500));
+        assert!(middle > 0.0 && middle < 1.0);
+        let mut fade = ExitFade {
+            from: 0.5,
+            at: now,
+            reduced: false,
+        };
+        let opacity = fade.sample(now + Duration::from_millis(300), false);
+        assert!(opacity > 0.0 && opacity < 0.5);
+        assert_eq!(fade.sample(now + Duration::from_millis(600), false), 0.0);
+    }
+
+    #[test]
     fn collapsed_expiry_never_reveals_hidden_notice_content() {
         let now = Instant::now();
         let mut center = crate::notifications::Center::default();
@@ -1084,11 +1102,11 @@ mod tests {
     }
 
     #[test]
-    fn notification_clock_is_linear() {
-        assert_eq!(easing(0.25), 0.25);
-        assert_eq!(easing(0.5), 0.5);
-        assert_eq!(easing(-1.0), 0.0);
-        assert_eq!(easing(2.0), 1.0);
+    fn notification_clock_is_eased_except_for_reduced_motion() {
+        assert!(motion::ease(0.5, motion::APPEARANCE, false) > 0.9);
+        assert_eq!(motion::ease(0.5, motion::APPEARANCE, true), 0.5);
+        assert_eq!(motion::ease(-1.0, motion::APPEARANCE, false), 0.0);
+        assert_eq!(motion::ease(2.0, motion::APPEARANCE, false), 1.0);
     }
 
     #[test]
@@ -1105,22 +1123,33 @@ mod tests {
             scrollable: false,
         };
         let middle = now + MOTION / 2;
+        let expected = -100.0 * motion::ease(0.625, motion::REPOSITION, false);
+        let opacity = state.opacity(middle);
         assert_eq!(
             state.sample(-200.0, false, false, middle),
-            (-50.0, 0.5, true)
+            (expected, opacity, true)
         );
         assert_eq!(
-            state.sample(-200.0, false, false, middle + MOTION / 2),
-            (-125.0, 1.0, true)
+            state.sample(-200.0, false, false, middle),
+            (expected, opacity, true)
+        );
+        assert_eq!(
+            state.sample(-200.0, false, false, middle + motion::NOTICE_MOVE),
+            (-200.0, 1.0, false)
         );
         let mut fade = ExitFade {
             from: 0.5,
             at: now,
             reduced: false,
         };
-        assert_eq!(fade.sample(middle, true), 0.25);
-        assert_eq!(fade.sample(middle, true), 0.25);
-        assert_eq!(fade.sample(middle + motion::REDUCED / 2, true), 0.125);
+        let middle_exit = now + motion::NOTICE_EXIT / 2;
+        let remaining = 0.5 * (1.0 - motion::ease(0.5, motion::FADE, false));
+        assert_eq!(fade.sample(middle_exit, true), remaining);
+        assert_eq!(fade.sample(middle_exit, true), remaining);
+        assert_eq!(
+            fade.sample(middle_exit + motion::REDUCED / 2, true),
+            remaining / 2.0
+        );
         let mut state = Position {
             from: 0.0,
             to: 0.0,
@@ -1131,8 +1160,8 @@ mod tests {
             reduced: false,
             scrollable: false,
         };
-        assert_eq!(state.sample(0.0, true, true, middle), (0.0, 0.5, true));
-        assert_eq!(state.sample(0.0, true, true, middle), (0.0, 0.5, true));
+        assert_eq!(state.sample(0.0, true, true, middle), (0.0, opacity, true));
+        assert_eq!(state.sample(0.0, true, true, middle), (0.0, opacity, true));
         assert_eq!(
             state.sample(0.0, true, false, middle + motion::REDUCED),
             (0.0, 1.0, false)

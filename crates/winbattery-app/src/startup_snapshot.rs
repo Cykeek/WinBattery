@@ -70,12 +70,18 @@ impl Snapshot {
         self.client == client
     }
 
-    pub(crate) fn release(self, window: &mut Window) {
-        for image in self.images {
+    pub(crate) fn release(mut self, window: &mut Window) {
+        self.release_images(window);
+    }
+
+    pub(crate) fn release_images(&mut self, window: &mut Window) -> bool {
+        let released = !self.images.is_empty();
+        for image in self.images.drain(..) {
             if let Err(error) = window.drop_image(image) {
                 crate::log::warn("app.startup_image_release", error.to_string());
             }
         }
+        released
     }
 }
 

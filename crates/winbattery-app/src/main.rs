@@ -12,7 +12,9 @@ mod assets;
 mod bios_controls;
 mod bootstrap;
 mod client;
+mod home_presentation;
 mod log;
+mod motion;
 mod notification_view;
 mod notifications;
 mod prefs;
@@ -41,6 +43,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions, div, img, px, rgba,
     size,
 };
+use home_presentation::{HomePresentation, HomeValues, health_values};
 use prefs::{ExitBehavior, UiScale};
 use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
 use winbattery_core::conflict::{ConflictResolution, ConflictState};
@@ -164,6 +167,7 @@ struct WinBattery {
     /// How far the service lifecycle got before the window opened.
     startup: Startup,
     loading: startup_loading::State,
+    home_values: HomeValues,
     startup_events: Option<std::sync::mpsc::Receiver<startup_loading::Stage>>,
     service_started_at: Option<SystemTime>,
     /// What the title-bar close button does; persisted in %LOCALAPPDATA%.
@@ -212,6 +216,7 @@ impl WinBattery {
             busy: true,
             startup: Startup::Starting,
             loading: startup_loading::State::new(),
+            home_values: HomeValues::default(),
             startup_events: None,
             service_started_at: None,
             preferences: prefs::load(),
@@ -1283,7 +1288,13 @@ impl WinBattery {
             )
     }
 
-    fn home(&self, m: &Metrics, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn home(
+        &mut self,
+        m: &Metrics,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(status) = self
             .status
             .as_ref()
@@ -1310,11 +1321,13 @@ impl WinBattery {
         m.rate_chart =
             (m.card_height - (m.card_pad() + 1.0) * 2.0 - m.body_gap() - footer_height).max(1.0);
         m.graph_chart = (m.rate_chart - m.footer_meta() as f32 * 1.2 - m.lerp(6.0, 10.4)).max(1.0);
-        let health = health_card(status, p, m, window, cx);
-        let stats = stats_card(status, self.busy, p, m, cx);
-        let rate = charging_rate_card(status, self.rate_hover, p, m, cx);
-        let graph = battery_graph_card(status, self.graph_hover, p, m, cx);
-        let runtime = app_usage_card(status, p, m, cx);
+        let entrance = self.loading.entrance(Instant::now());
+        let visual = self.home_values.sample(status, entrance);
+        let health = health_card(status, &visual, p, m, window, cx);
+        let stats = stats_card(status, &visual, self.busy, p, m, cx);
+        let rate = charging_rate_card(status, &visual, self.rate_hover, p, m, cx);
+        let graph = battery_graph_card(status, &visual, self.graph_hover, p, m, cx);
+        let runtime = app_usage_card(status, &visual, p, m, cx);
         if m.stacked {
             return content.children([stats, health, runtime, rate, graph].into_iter().map(
                 |card| {
@@ -1774,7 +1787,7 @@ impl Render for WinBattery {
                 cx,
             );
         }
-        startup_loading::tick(self, window, cx);
+        startup_loading::tick(self, dark, window, cx);
         if self.loading.show_loading() {
             return startup_loading::view(root_w, root_h, p, self, window, cx)
                 .bg(rgba(home_palette(p).bg));
@@ -1890,13 +1903,9 @@ impl Render for WinBattery {
                                             .w(px(m.content))
                                             .mx(px(m.gutter))
                                             .child(match page {
-                                                Page::Home => {
-                                                    let content =
-                                                        self.home(&m, home_palette(p), window, cx);
-                                                    self.loading
-                                                        .appear(content, window)
-                                                        .into_any_element()
-                                                }
+                                                Page::Home => self
+                                                    .home(&m, home_palette(p), window, cx)
+                                                    .into_any_element(),
                                                 Page::Settings => {
                                                     self.settings(&m, p, cx).into_any_element()
                                                 }
@@ -2007,7 +2016,11 @@ impl Metrics {
     fn new(width: f32, height: f32) -> Self {
         let width = width.max(1.0);
         let height = height.max(1.0);
-        let stacked = width < 980.0 || height < 560.0;
+        // Width alone decides the shape: a wide but short client keeps the
+        // two-row grid, whose card height already shrinks to fit the height.
+        // Stacking on height as well turned a 1688 x 693 client at 125% into
+        // a single stretched column even though both rows fit side by side.
+        let stacked = width < 980.0;
         if stacked {
             let mut metrics = Self::new(980.0, 560.0);
             metrics.stacked = true;
@@ -2502,21 +2515,6 @@ fn health_segments(percent: u32) -> usize {
     (percent.min(100) as f32 * 37.0 / 100.0).round() as usize
 }
 
-fn health_values(status: &StatusSnapshot, now: u64) -> (Option<u32>, Option<u32>) {
-    let health = status
-        .health
-        .as_ref()
-        .filter(|health| health.is_current(now));
-    (
-        health
-            .and_then(|health| health.percent())
-            .map(|value| value.round() as u32),
-        health
-            .and_then(|health| health.cycles)
-            .filter(|value| (1..u32::MAX).contains(value)),
-    )
-}
-
 /// The basename without its ".exe" suffix, for the row's primary label. A
 /// pure display transform of the measured identity, never an invented name.
 fn app_display_name(name: &str) -> String {
@@ -2589,6 +2587,7 @@ fn app_usage_caption(current: bool) -> &'static str {
 
 fn app_usage_card(
     status: &StatusSnapshot,
+    visual: &HomePresentation,
     p: Palette,
     m: &Metrics,
     cx: &mut Context<WinBattery>,
@@ -2607,14 +2606,13 @@ fn app_usage_card(
         .overflow_hidden()
         .gap(px(row_gap));
     if usage.rows.is_empty() {
-        body = body.items_center().justify_center().child(mono_text(
-            app_usage_caption(current),
-            m.meta_size(),
-            p.muted,
-        ));
+        body = body.items_center().justify_center().child(
+            mono_text(app_usage_caption(current), m.meta_size(), p.muted)
+                .opacity(visual.entrance.fraction(motion::DETAILS)),
+        );
     } else {
-        for row in &usage.rows {
-            let frac = row.share.clamp(0.0, 1.0);
+        for (index, row) in usage.rows.iter().enumerate() {
+            let frac = visual.usage[index];
             body = body.child(
                 div()
                     .flex()
@@ -2626,6 +2624,7 @@ fn app_usage_card(
                         div()
                             .flex()
                             .items_center()
+                            .opacity(visual.usage_progress[index])
                             .gap(px(m.lerp(6.0, 8.0)))
                             .child(app_chip(row, chip, p, m, cx))
                             .child(
@@ -2660,11 +2659,29 @@ fn app_usage_card(
                                             .w(gpui::relative(frac)),
                                     ),
                             )
-                            .child(div().flex_shrink_0().child(mono_text(
-                                app_usage_percent(row),
-                                m.type_lerp(9, 13),
-                                p.muted,
-                            ))),
+                            .child({
+                                let settled = visual.usage_progress[index] >= 1.0;
+                                div()
+                                    .flex_shrink_0()
+                                    .relative()
+                                    .child(
+                                        mono_text(
+                                            app_usage_percent(row),
+                                            m.type_lerp(9, 13),
+                                            p.muted,
+                                        )
+                                        .opacity(if settled { 1.0 } else { 0.0 }),
+                                    )
+                                    .when(!settled, |label| {
+                                        label.child(div().absolute().right_0().top_0().child(
+                                            mono_text(
+                                                format!("{:.0}%", frac * 100.0),
+                                                m.type_lerp(9, 13),
+                                                p.muted,
+                                            ),
+                                        ))
+                                    })
+                            }),
                     ),
             );
         }
@@ -2702,12 +2719,18 @@ fn app_usage_card(
 
 fn health_card(
     status: &StatusSnapshot,
+    visual: &HomePresentation,
     p: Palette,
     m: &Metrics,
     window: &mut Window,
     cx: &mut Context<WinBattery>,
 ) -> Div {
     let (percent, cycles) = health_values(status, winbattery_core::now_ms());
+    let drawn_percent = if visual.entrance.fraction(motion::HEALTH) >= 1.0 {
+        percent
+    } else {
+        visual.health.map(|value| value.round() as u32)
+    };
     let footer_height = measured_height(
         card_footer("Health", p, m),
         m.health_width - (m.card_pad() + 1.0) * 2.0,
@@ -2750,7 +2773,10 @@ fn health_card(
                             .when_some(percent, |gauge, percent| {
                                 gauge.child(
                                     gpui::svg()
-                                        .path(format!("health/{}.svg", health_segments(percent)))
+                                        .path(format!(
+                                            "health/{}.svg",
+                                            health_segments(drawn_percent.unwrap_or(percent))
+                                        ))
                                         .absolute()
                                         .inset_0()
                                         .w_full()
@@ -2769,7 +2795,7 @@ fn health_card(
                                     .gap(px(centre_gap))
                                     .child(
                                         mono_text(
-                                            percent
+                                            drawn_percent
                                                 .map(|value| format!("{value}%"))
                                                 .unwrap_or_else(|| "—".into()),
                                             m.type_lerp(12, 18),
@@ -2779,6 +2805,13 @@ fn health_card(
                                     )
                                     .child(mono_text(
                                         cycles
+                                            .map(|target| {
+                                                if visual.entrance.fraction(motion::HEALTH) >= 1.0 {
+                                                    target
+                                                } else {
+                                                    visual.cycles.unwrap_or(0.0).round() as u32
+                                                }
+                                            })
                                             .map(|value| value.to_string())
                                             .unwrap_or_else(|| "—".into()),
                                         m.type_lerp(10, 16),
@@ -2798,24 +2831,19 @@ fn health_card(
 
 fn stats_card(
     status: &StatusSnapshot,
+    visual: &HomePresentation,
     busy: bool,
     p: Palette,
     m: &Metrics,
     cx: &mut Context<WinBattery>,
 ) -> Div {
     let accent = p.accent;
-    let percent = status
-        .state
-        .as_ref()
-        .filter(|state| state.percent_known)
-        .map(|state| state.percent);
-    let current = status.reading_is_current(winbattery_core::now_ms());
-    let fresh_percent = percent.filter(|_| current);
+    let fresh_percent = visual.battery;
     let label = fresh_percent
-        .map(|v| format!("{v}%"))
+        .map(|v| format!("{v:.0}%"))
         .unwrap_or_else(|| "—".to_string());
     let badge = home_status_label(status, winbattery_core::now_ms());
-    let fill = fresh_percent.unwrap_or(0).min(100) as f32 / 100.0;
+    let fill = fresh_percent.unwrap_or(0.0).min(100.0) / 100.0;
     let limit = status.band_stop.min(100) as f32 / 100.0;
     let bar_area = m.lerp(24.0, 50.0);
     let bar_h = m.lerp(12.0, 20.0);
@@ -2846,7 +2874,10 @@ fn stats_card(
                             // Neutral outline, no accent fill: no status colour
                             // may imply the charge stopped. The bar keeps its
                             // fill; only the pill stays quiet.
-                            .child(home_badge(badge, p, m)),
+                            .child(
+                                home_badge(badge, p, m)
+                                    .opacity(visual.entrance.fraction(motion::DETAILS)),
+                            ),
                     )
                     .child(
                         div()
@@ -2889,11 +2920,14 @@ fn stats_card(
                             .flex()
                             .justify_center()
                             .pt(px(m.lerp(2.0, 12.0)))
-                            .child(mono_text(
-                                battery_power_label(status, winbattery_core::now_ms()),
-                                m.meta_size(),
-                                p.muted,
-                            )),
+                            .child(
+                                mono_text(
+                                    battery_power_label(status, winbattery_core::now_ms()),
+                                    m.meta_size(),
+                                    p.muted,
+                                )
+                                .opacity(visual.entrance.fraction(motion::DETAILS)),
+                            ),
                     )
                     .child(
                         div()
@@ -3193,6 +3227,7 @@ fn nearest_rate_point(points: &[(f32, f32)], x: f32) -> Option<(f32, f32)> {
 
 fn charging_rate_card(
     status: &StatusSnapshot,
+    visual: &HomePresentation,
     hover_x: Option<f32>,
     p: Palette,
     m: &Metrics,
@@ -3200,6 +3235,7 @@ fn charging_rate_card(
 ) -> Div {
     let now = winbattery_core::now_ms();
     let segments = charging_rate_segments(status, now);
+    let reveal = visual.entrance.fraction(motion::RATE);
     let points: Vec<(f32, f32)> = segments.iter().flatten().copied().collect();
     let hovered = hover_x.and_then(|x| nearest_rate_point(&points, x));
     let negative = segments.iter().flatten().any(|(_, v)| *v < 0.0);
@@ -3245,42 +3281,50 @@ fn charging_rate_card(
                                 )
                         };
                         let zero = (1.0 - (0.0 - low) / (peak - low)).clamp(0.0, 1.0);
-                        for segment in &segments {
-                            if segment.len() < 2 {
-                                continue;
+                        let mask = gpui::ContentMask {
+                            bounds: Bounds {
+                                origin: bounds.origin,
+                                size: gpui::size(bounds.size.width * reveal, bounds.size.height),
+                            },
+                        };
+                        window.with_content_mask((reveal < 1.0).then_some(mask), |window| {
+                            for segment in &segments {
+                                if segment.len() < 2 {
+                                    continue;
+                                }
+                                let mut area = gpui::PathBuilder::fill();
+                                let mut line = gpui::PathBuilder::stroke(px(1.0))
+                                    .dash_array(&[px(5.0), px(5.0)]);
+                                let (first_x, first_y) = segment[0];
+                                area.move_to(
+                                    bounds.origin
+                                        + gpui::point(
+                                            bounds.size.width * first_x,
+                                            bounds.size.height * zero,
+                                        ),
+                                );
+                                line.move_to(position(first_x, first_y));
+                                for &(x, y) in segment {
+                                    area.line_to(position(x, y));
+                                    line.line_to(position(x, y));
+                                }
+                                let last_x = segment.last().map(|p| p.0).unwrap_or(first_x);
+                                area.line_to(
+                                    bounds.origin
+                                        + gpui::point(
+                                            bounds.size.width * last_x,
+                                            bounds.size.height * zero,
+                                        ),
+                                );
+                                area.close();
+                                if let Ok(path) = area.build() {
+                                    window.paint_path(path, rgba((p.accent & 0xFFFFFF00) | 0x0D));
+                                }
+                                if let Ok(path) = line.build() {
+                                    window.paint_path(path, rgba(p.accent));
+                                }
                             }
-                            let mut area = gpui::PathBuilder::fill();
-                            let mut line =
-                                gpui::PathBuilder::stroke(px(1.0)).dash_array(&[px(5.0), px(5.0)]);
-                            let (first_x, first_y) = segment[0];
-                            area.move_to(
-                                bounds.origin
-                                    + gpui::point(
-                                        bounds.size.width * first_x,
-                                        bounds.size.height * zero,
-                                    ),
-                            );
-                            line.move_to(position(first_x, first_y));
-                            for &(x, y) in segment {
-                                area.line_to(position(x, y));
-                                line.line_to(position(x, y));
-                            }
-                            let last_x = segment.last().map(|p| p.0).unwrap_or(first_x);
-                            area.line_to(
-                                bounds.origin
-                                    + gpui::point(
-                                        bounds.size.width * last_x,
-                                        bounds.size.height * zero,
-                                    ),
-                            );
-                            area.close();
-                            if let Ok(path) = area.build() {
-                                window.paint_path(path, rgba((p.accent & 0xFFFFFF00) | 0x0D));
-                            }
-                            if let Ok(path) = line.build() {
-                                window.paint_path(path, rgba(p.accent));
-                            }
-                        }
+                        });
                     },
                 )
                 .w_full()
@@ -3338,11 +3382,14 @@ fn charging_rate_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(mono_text(
-                    charging_rate_empty_state(status, now),
-                    m.meta_size(),
-                    p.muted,
-                )),
+                .child(
+                    mono_text(
+                        charging_rate_empty_state(status, now),
+                        m.meta_size(),
+                        p.muted,
+                    )
+                    .opacity(visual.entrance.fraction(motion::DETAILS)),
+                ),
         );
     }
     let chart = chart
@@ -3449,6 +3496,7 @@ fn graph_bar_color(accent: u32, known: bool, hovered: Option<usize>, index: usiz
 
 fn battery_graph_card(
     status: &StatusSnapshot,
+    visual: &HomePresentation,
     hovered: Option<usize>,
     p: Palette,
     m: &Metrics,
@@ -3487,7 +3535,7 @@ fn battery_graph_card(
                 .children(history.iter().enumerate().map(|(index, day)| {
                     let known = trusted && day.samples > 0;
                     let bar_height = if known {
-                        day.max.min(100) as f32 * height / 100.0
+                        visual.routine[index] * height / 100.0
                     } else {
                         0.0
                     };
@@ -3535,7 +3583,7 @@ fn battery_graph_card(
     });
     if let Some(index) = active {
         let day = &history[index];
-        let bar_height = day.max.min(100) as f32 * height / 100.0;
+        let bar_height = visual.routine[index] * height / 100.0;
         let center = plot_left + graph_column(plot, bar_w, history.len(), index).0;
         let label = format!("{}% on {}", day.max.min(100), full_weekday(&day.day));
         let pill_width = m.hover_pill_width(&label);
@@ -3566,15 +3614,18 @@ fn battery_graph_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(mono_text(
-                    if trusted || status.record.state == RecordState::Absent {
-                        "Analyzing Data"
-                    } else {
-                        "Record unavailable"
-                    },
-                    m.meta_size(),
-                    p.muted,
-                )),
+                .child(
+                    mono_text(
+                        if trusted || status.record.state == RecordState::Absent {
+                            "Analyzing Data"
+                        } else {
+                            "Record unavailable"
+                        },
+                        m.meta_size(),
+                        p.muted,
+                    )
+                    .opacity(visual.entrance.fraction(motion::DETAILS)),
+                ),
         );
     }
     home_card(p, m).child(
@@ -4327,6 +4378,116 @@ fn main() {
 #[cfg(test)]
 mod palette_tests {
     #[test]
+    fn home_wake_keeps_usage_and_day_progress_when_order_changes() {
+        use std::time::{Duration, Instant};
+        let now = winbattery_core::now_ms();
+        let clock = Instant::now();
+        let mut status = home_snapshot();
+        status.updated_at_ms = now;
+        status.state.as_mut().unwrap().read_at_ms = now;
+        status.app_usage = winbattery_core::appusage::attribute(
+            vec![("chrome.exe".into(), 700), ("game.exe".into(), 300)],
+            &std::collections::HashMap::new(),
+            2000.0,
+            3_600_000,
+        );
+        let day = |name: &str, max| winbattery_core::history::DayBucket {
+            day: name.into(),
+            max,
+            samples: 1,
+            charged: 0.0,
+            discharged: 0.0,
+            ac_ms: 0,
+            bat_ms: 0,
+            min: 0,
+        };
+        status.history = vec![day("2026-12-11", 80), day("2026-12-12", 90)];
+        status.record.state = winbattery_core::ipc::RecordState::Sealed;
+        let mut values = super::HomeValues::default();
+        let entrance =
+            super::motion::Entrance::new(clock, clock + Duration::from_millis(700), false);
+        let before = values.sample(&status, entrance);
+        assert!(
+            before
+                .routine
+                .iter()
+                .all(|value| *value > 0.0 && *value < 80.0)
+        );
+        status.app_usage.rows.swap(0, 1);
+        status.history.swap(0, 1);
+        let reordered = values.sample(&status, entrance);
+        assert_eq!(reordered.usage, vec![before.usage[1], before.usage[0]]);
+        assert_eq!(
+            reordered.routine,
+            vec![before.routine[1], before.routine[0]]
+        );
+        status.state.as_mut().unwrap().read_at_ms = 1;
+        status.updated_at_ms = 1;
+        assert_eq!(values.sample(&status, entrance).battery, None);
+        status.app_usage.rows.clear();
+        status.record.state = winbattery_core::ipc::RecordState::Absent;
+        let missing = values.sample(&status, entrance);
+        assert!(missing.usage.is_empty());
+        assert_eq!(missing.routine, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn home_presentation_grows_real_values_retargets_and_keeps_unknowns() {
+        use super::{HomeValues, motion};
+        use std::time::{Duration, Instant};
+        let now = winbattery_core::now_ms();
+        let clock = Instant::now();
+        let mut status = home_snapshot();
+        status.updated_at_ms = now;
+        status.state.as_mut().unwrap().read_at_ms = now;
+        status.health = Some(winbattery_core::health::HealthTelemetry {
+            designed_capacity_mwh: Some(40_000),
+            full_charge_capacity_mwh: Some(40_000),
+            cycles: Some(184),
+            read_at_ms: now,
+        });
+        status.app_usage = winbattery_core::appusage::attribute(
+            vec![("chrome.exe".into(), 700), ("game.exe".into(), 300)],
+            &std::collections::HashMap::new(),
+            2000.0,
+            3_600_000,
+        );
+        let mut values = HomeValues::default();
+        let entrance = |ms| motion::Entrance::new(clock, clock + Duration::from_millis(ms), false);
+        let empty = values.sample(&status, entrance(0));
+        assert_eq!(empty.battery, Some(0.0));
+        assert_eq!(empty.health, Some(0.0));
+        assert_eq!(empty.cycles, Some(0.0));
+        assert_eq!(empty.usage, vec![0.0, 0.0]);
+        let partial = values.sample(&status, entrance(700));
+        assert!(partial.battery.unwrap() > 0.0 && partial.battery.unwrap() < 80.0);
+        assert!(partial.health.unwrap() > 0.0 && partial.health.unwrap() < 100.0);
+        assert!(partial.cycles.unwrap() > 0.0 && partial.cycles.unwrap() < 184.0);
+        status.state.as_mut().unwrap().percent = 90;
+        status.app_usage.rows[0].share = 0.8;
+        let retarget = values.sample(&status, entrance(700));
+        assert_eq!(retarget.battery, partial.battery);
+        assert_eq!(retarget.usage, partial.usage);
+        let final_values = values.sample(&status, entrance(1800));
+        assert_eq!(final_values.battery, Some(90.0));
+        assert_eq!(final_values.health, Some(100.0));
+        assert_eq!(final_values.cycles, Some(184.0));
+        assert_eq!(final_values.usage[0], 0.8);
+        let reduced =
+            HomeValues::default().sample(&status, motion::Entrance::new(clock, clock, true));
+        assert_eq!(reduced.battery, Some(90.0));
+        assert_eq!(reduced.health, Some(100.0));
+        assert_eq!(reduced.cycles, Some(184.0));
+        status.state.as_mut().unwrap().percent_known = false;
+        status.health = None;
+        let unknown = values.sample(&status, entrance(800));
+        assert_eq!(unknown.battery, None);
+        assert_eq!(unknown.health, None);
+        assert_eq!(unknown.cycles, None);
+        assert!(status.state.as_ref().unwrap().percent == 90 && status.band_stop == 80);
+    }
+
+    #[test]
     fn app_display_names_preserve_unicode_and_case_insensitive_suffixes() {
         for (name, expected) in [
             ("测试🙂", "测试🙂"),
@@ -4916,6 +5077,27 @@ mod palette_tests {
         }
         assert_eq!(super::weekday("2026-12-04"), "Fri");
         assert_eq!(super::weekday("not a date"), "—");
+    }
+
+    #[test]
+    fn wide_short_client_keeps_the_two_row_home() {
+        // Reported: a 1688 x 693 client at 125% interface scale is
+        // 1350.4 x 554.4 app units. The height is below the old 560
+        // threshold, but the width fits both rows, so stacking there
+        // stretched every card into one column.
+        let wide_short = super::Metrics::new(1350.4, 554.4);
+        assert!(!wide_short.stacked);
+        assert!(wide_short.content >= 874.0);
+        assert!(
+            wide_short.card_height * 2.0
+                + wide_short.caption_height
+                + wide_short.gutter * 2.0
+                + wide_short.gap
+                <= 554.41
+        );
+        // Only a genuinely narrow client stacks.
+        assert!(super::Metrics::new(900.0, 900.0).stacked);
+        assert!(super::Metrics::new(844.0, 346.5).stacked);
     }
 
     #[test]
