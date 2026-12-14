@@ -7,12 +7,12 @@ diag.json
 /.idea
 /.vscode
 
-# cykeek:begin
-# Workspace contract — local, never committed.
-/AGENTS.md
-/DESIGN.md
-/HEARTBEAT.md
-/.cykeek/
+# >>> cykeek >>>
+# Share the contracts, keep local evidence private.
+.cykeek/
+!AGENTS.md
+!DESIGN.md
+!HEARTBEAT.md
 
 # Agent tooling copied into the workspace, not part of the product.
 /.ccode/
@@ -31,4 +31,4 @@ desktop.ini
 *.orig
 *.rej
 *.swp
-# cykeek:end
+# <<< cykeek <<<
