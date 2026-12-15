@@ -56,6 +56,7 @@ struct Settings<'a> {
     p: Palette,
     stacked: bool,
     align_start: bool,
+    charging: bool,
     heading: u32,
     reading: u32,
 }
@@ -82,6 +83,7 @@ impl WinBattery {
             p,
             stacked,
             align_start: stacked || self.settings_tab == SettingsTab::General,
+            charging: self.settings_tab == SettingsTab::Charging,
             heading: if dark { tokens::TEXT_DISABLED } else { p.muted },
             reading: if dark {
                 tokens::TEXT_SECONDARY
@@ -112,6 +114,8 @@ impl WinBattery {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    .relative()
+                    .top(px(1.0))
                     .child(
                         txt("Settings", 22, p.text)
                             .font_weight(FontWeight::MEDIUM)
@@ -241,13 +245,17 @@ impl Settings<'_> {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_size(px(13.0))
                                 .line_height(px(16.0))
+                                .whitespace_nowrap()
+                                .when(tab == SettingsTab::Charging, |d| d.w(px(56.0)))
+                                .relative()
+                                .top(px(1.0))
                                 .child(tab.label()),
                         )
-                        .child(
-                            div()
-                                .h(px(2.0))
-                                .bg(rgba(if active { p.accent } else { p.border })),
-                        ),
+                        .child(div().h(px(2.0)).mx(px(1.0)).bg(rgba(if active {
+                            p.accent
+                        } else {
+                            p.border
+                        }))),
                 );
             bar = bar.child(activate(
                 self.focusable(button),
@@ -273,6 +281,7 @@ impl Settings<'_> {
             .border_color(rgba(self.p.border))
             .rounded(px(12.0))
             .px(px(tokens::SPACING_20))
+            .when(self.charging, |d| d.pr(px(18.0)))
             .py(px(CARD_PADDING))
     }
 
@@ -455,7 +464,9 @@ impl Settings<'_> {
             let mut option = self
                 .option(
                     format!("{id}-{enabled}"),
-                    crate::assets::tracked_label(label, tokens::FONT_TEXT, 12, 14.0, self.window),
+                    crate::assets::tracked_label(label, tokens::FONT_TEXT, 12, 14.0, self.window)
+                        .relative()
+                        .top(px(-1.0)),
                     chosen,
                     false,
                 )
