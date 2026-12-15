@@ -12,8 +12,9 @@ use winbattery_core::{
 };
 
 use crate::{
-    ExitBehavior, Metrics, Palette, Startup, UiScale, WinBattery, activate, activate_in_window,
-    bios_controls, body_text, effective_name, focus_ring, lighten, next_tab, notifications,
+    BiosAuthState, ExitBehavior, Metrics, Palette, Startup, UiScale, WinBattery, activate,
+    activate_in_window, bios_controls, body_text, effective_name, focus_ring, lighten, next_tab,
+    notifications,
     tokens::{self, settings::*},
     txt,
 };
@@ -55,6 +56,7 @@ struct Settings<'a> {
     scroll: &'a gpui::ScrollHandle,
     p: Palette,
     stacked: bool,
+    balanced: bool,
     align_start: bool,
     charging: bool,
     heading: u32,
@@ -62,6 +64,225 @@ struct Settings<'a> {
 }
 
 impl WinBattery {
+    pub(super) fn can_authenticate_bios(&self) -> bool {
+        self.startup == Startup::Ready
+            && self.status.as_ref().is_some_and(|status| {
+                status.bios_authentication == winbattery_core::bios::BiosAuthentication::Required
+                    && bios_controls::inventory_confirmed(status)
+                    && bios_controls::write_block(status).is_none()
+            })
+    }
+
+    fn authenticate_bios(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.can_authenticate_bios() || self.bios_password.is_empty() {
+            return;
+        }
+        self.bios_auth_error = None;
+        self.bios_auth_state = BiosAuthState::Busy;
+        let password =
+            winbattery_core::ipc::BiosPassword::new(std::mem::take(&mut *self.bios_password));
+        self.send(Request::AuthenticateBios { password }, cx);
+    }
+
+    pub(super) fn open_bios_auth(&mut self, cx: &mut Context<Self>) {
+        if !self.can_authenticate_bios() {
+            return;
+        }
+        self.bios_auth_epoch += 1;
+        self.bios_auth_open = true;
+        self.bios_auth_state = BiosAuthState::Idle;
+        self.bios_auth_error = None;
+        self.bios_auth_focus_pending = true;
+        self.bios_password = Default::default();
+        cx.notify();
+    }
+
+    pub(super) fn close_bios_auth(&mut self, cx: &mut Context<Self>) {
+        self.bios_auth_epoch += 1;
+        self.bios_auth_open = false;
+        self.bios_auth_state = BiosAuthState::Idle;
+        self.bios_auth_error = None;
+        self.bios_password = Default::default();
+        cx.notify();
+    }
+
+    /// The authentication decision, drawn over the page while the row's
+    /// Authenticate button is open. Underlying controls stay visible but the
+    /// layer owns the pointer, so nothing behind it can be pressed.
+    pub(super) fn bios_auth_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        if !self.bios_auth_open {
+            return div();
+        }
+        let state = self.bios_auth_state;
+        let editable = !matches!(state, BiosAuthState::Busy | BiosAuthState::Success);
+        let ready = editable
+            && !self.bios_password.is_empty()
+            && self.can_authenticate_bios()
+            && !self.busy;
+        let label = bios_auth_label(state);
+        let (fill, ink) = match state {
+            BiosAuthState::Busy | BiosAuthState::Success => (p.accent, p.accent_text),
+            // p.danger is the readable red for text, not a fill: white on it
+            // is about 2:1. The solid danger fill keeps the label legible.
+            BiosAuthState::Rejected => (tokens::STATE_DANGER, 0xFFFFFFFF),
+            BiosAuthState::Unconfirmed => (p.surface_hover, p.muted),
+            BiosAuthState::Idle if ready => (p.accent, p.accent_text),
+            BiosAuthState::Idle => (p.surface_hover, p.muted),
+        };
+
+        let focus = self.bios_input_focus.clone().tab_index(next_tab());
+        let view = cx.entity();
+        let masked = "•".repeat(self.bios_password.chars().count().min(30));
+        let field = div()
+            .id("bios-auth-password")
+            .w_full()
+            .h(px(36.0))
+            .flex()
+            .items_center()
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgba(p.border))
+            .bg(rgba(p.bg))
+            .overflow_hidden()
+            .track_focus(&focus)
+            .relative()
+            .cursor_text()
+            .child(if self.bios_password.is_empty() {
+                body_text("Enter BIOS password", 12, p.muted)
+            } else {
+                body_text(masked, 12, p.text).whitespace_nowrap()
+            })
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            gpui::ElementInputHandler::new(bounds, view),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
+                let key = &event.keystroke;
+                match key.key.as_str() {
+                    "enter" if !event.is_held => app.authenticate_bios(cx),
+                    "backspace" => {
+                        app.bios_password.pop();
+                        app.bios_auth_state = BiosAuthState::Idle;
+                        app.bios_auth_error = None;
+                    }
+                    "escape" => app.close_bios_auth(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+
+        let submit_focus = self.bios_auth_submit_focus.clone().tab_index(next_tab());
+        let primary = focus_ring(
+            div()
+                .id("bios-auth-submit")
+                .w_full()
+                .h(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens::RADIUS_8))
+                .border_1()
+                .border_color(rgba(p.border))
+                .bg(rgba(fill))
+                .text_color(rgba(ink))
+                .track_focus(&submit_focus)
+                .child(body_text(label, 12, ink)),
+            p,
+        );
+        let primary = if ready {
+            activate(
+                primary.cursor_pointer().hover(move |s| s.opacity(0.9)),
+                cx,
+                Rc::new(WinBattery::authenticate_bios),
+            )
+        } else {
+            primary
+        };
+
+        let close_focus = self.bios_auth_close_focus.clone().tab_index(next_tab());
+        let close = focus_ring(
+            div()
+                .id("bios-auth-close")
+                .w_full()
+                .h(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens::RADIUS_8))
+                .border_1()
+                .border_color(rgba(p.border))
+                .track_focus(&close_focus)
+                .child(body_text("Close", 12, p.muted)),
+            p,
+        );
+        let close = activate(
+            close
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgba(p.surface_hover))),
+            cx,
+            Rc::new(|app: &mut WinBattery, cx: &mut Context<WinBattery>| app.close_bios_auth(cx)),
+        );
+
+        let card = div()
+            .w(px(460.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgba(p.border))
+            .bg(rgba(p.surface))
+            .child(
+                txt("BIOS Authentication", 13, p.text)
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_height(px(16.0)),
+            )
+            .child(
+                body_text(
+                    "Enter your BIOS password to enable firmware editing.",
+                    11,
+                    p.muted,
+                )
+                .line_height(px(14.0)),
+            )
+            .child(field)
+            .child(primary)
+            .child(close)
+            .when_some(self.bios_auth_error.clone(), |card, error| {
+                card.child(body_text(error, 11, p.danger).line_height(px(14.0)))
+            });
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .occlude()
+            .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    app.close_bios_auth(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(card)
+    }
+
     pub(super) fn settings(
         &self,
         m: &Metrics,
@@ -82,6 +303,7 @@ impl WinBattery {
             scroll: &self.scroll,
             p,
             stacked,
+            balanced: false,
             align_start: stacked || self.settings_tab == SettingsTab::General,
             charging: self.settings_tab == SettingsTab::Charging,
             heading: if dark { tokens::TEXT_DISABLED } else { p.muted },
@@ -157,7 +379,10 @@ impl Settings<'_> {
     // GPUI moves focus without revealing nested controls in the scroll pane.
     // Measure after layout, including after a scale change. Never intercept wheel scrolling.
     fn focusable(&self, button: Stateful<Div>) -> Stateful<Div> {
-        let index = next_tab();
+        self.focusable_at(button, next_tab())
+    }
+
+    fn focusable_at(&self, button: Stateful<Div>, index: isize) -> Stateful<Div> {
         let button = focus_ring(button.tab_index(index).cursor_pointer(), self.p);
         button.when(self.p.focus_ring.is_some(), |button| {
             let scroll = self.scroll.clone();
@@ -315,6 +540,8 @@ impl Settings<'_> {
             .map(|d| {
                 if self.stacked {
                     d.w_full()
+                } else if self.balanced {
+                    d.flex_1().min_w_0()
                 } else {
                     d.w(px(LABEL_WIDTH))
                 }
@@ -324,7 +551,13 @@ impl Settings<'_> {
                     .line_height(px(16.0))
                     .font_weight(FontWeight::MEDIUM),
             )
-            .child(body_text(description, 11, self.p.muted).line_height(px(13.0)));
+            .child(
+                body_text(description, 11, self.p.muted).line_height(px(if self.balanced {
+                    14.0
+                } else {
+                    13.0
+                })),
+            );
         div()
             .flex()
             .w_full()
@@ -802,7 +1035,7 @@ impl Settings<'_> {
             ))))
             .px(px(14.0))
             .py(px(7.0))
-            .rounded(px(6.0))
+            .rounded(px(tokens::RADIUS_8))
             .bg(rgba(p.surface))
             .border_1()
             .border_color(rgba(p.border))
@@ -852,6 +1085,11 @@ impl Settings<'_> {
             ]
         };
         cards.push(self.sources(status));
+        let advanced = Settings {
+            balanced: true,
+            ..*self
+        };
+        cards.push(advanced.advanced(app, status, cx));
         if let Some(outcome) = app.mutation.as_ref() {
             cards.push(self.outcome(outcome));
         }
@@ -886,9 +1124,10 @@ impl Settings<'_> {
         );
         let mut rows = vec![self.row(
             "Battery Limit",
-            "Disabled monitors only. Charging may stay paused. To resume automatic charging, use Restore in Diagnostics before disabling.",
+            "Enabled firmware battery limit services",
             policy,
         )];
+        rows.push(self.named_bios_control("Battery Care", Some(status), app.busy, cx));
         if matches!(status.conflict, ConflictState::Degraded { .. }) {
             let disabled = app.busy || !bios_controls::conflict_actionable(status);
             let actions = div()
@@ -921,43 +1160,6 @@ impl Settings<'_> {
                 ),
             ));
         }
-        for control in &status.bios_controls {
-            rows.push(self.bios_control(control, status, app.busy, cx));
-        }
-        for feature in &status.bios_features {
-            if status.bios_controls.iter().any(|c| c.name == feature.name) {
-                continue;
-            }
-            let known = bios_controls::inventory_confirmed(status);
-            let value = if !known || !feature.enabled_known {
-                "Unverified"
-            } else if feature.enabled {
-                "Enabled"
-            } else {
-                "Disabled"
-            };
-            rows.push(
-                self.row(
-                    feature.name.clone(),
-                    if known {
-                        feature.status.as_deref().unwrap_or(
-                            "Reported by the service. This firmware setting is read-only.",
-                        )
-                    } else {
-                        "Refresh to confirm this firmware setting."
-                    }
-                    .to_owned(),
-                    self.value(value),
-                ),
-            );
-        }
-        if status.bios_controls.is_empty() && status.bios_features.is_empty() {
-            rows.push(self.reading(
-                "Battery Care",
-                "No BIOS settings available for editing.",
-                "Unavailable",
-            ));
-        }
         let mut card = self.section("BIOS settings", rows);
         if let Some(reason) = bios_controls::restore_block(Some(status)) {
             card = card.child(body_text(reason, 11, self.p.warning));
@@ -970,6 +1172,142 @@ impl Settings<'_> {
             ));
         }
         card
+    }
+
+    fn named_bios_control(
+        &self,
+        name: &'static str,
+        status: Option<&StatusSnapshot>,
+        busy: bool,
+        cx: &mut Context<WinBattery>,
+    ) -> Div {
+        if let Some(status) = status {
+            if let Some(control) = status
+                .bios_controls
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                return self.bios_control(control, status, busy, cx);
+            }
+        }
+        self.row(
+            name,
+            if status.is_some_and(bios_controls::inventory_confirmed) {
+                "Not reported by this firmware."
+            } else {
+                "Firmware setting unverified."
+            },
+            self.toggle(name, ["Disabled", "Enabled"], None, true, cx, |_, _, _| {}),
+        )
+    }
+
+    fn advanced(
+        &self,
+        app: &WinBattery,
+        status: Option<&StatusSnapshot>,
+        cx: &mut Context<WinBattery>,
+    ) -> Div {
+        use winbattery_core::bios::BiosAuthentication as Auth;
+        let fresh = status.filter(|s| bios_controls::inventory_confirmed(s));
+        let auth_state = fresh.map(|s| s.bios_authentication).unwrap_or_default();
+        let auth = match auth_state {
+            Auth::Unknown => "Unknown",
+            Auth::NotRequired => "Not required",
+            Auth::Required => "Required",
+            Auth::Authenticated => "Authenticated",
+        };
+        let description = match auth_state {
+            Auth::Unknown => "BIOS authentication state is unavailable.",
+            Auth::NotRequired => "This firmware does not require a password.",
+            Auth::Required => "Authenticate to enable firmware edits.",
+            Auth::Authenticated => "Verified by the service for this session.",
+        };
+        let p = self.p;
+        let control = if auth_state == Auth::Required {
+            let can = app.can_authenticate_bios() && !app.busy;
+            let button = div()
+                .id("authenticate-bios")
+                .w(px(116.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens::RADIUS_8))
+                .border_1()
+                .border_color(rgba(p.border))
+                .bg(rgba(p.surface_hover))
+                .tab_index(next_tab())
+                .child(body_text("Authenticate", 12, p.text));
+            let button = focus_ring(button, p);
+            let button = if can {
+                activate(
+                    button
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgba(p.bg)))
+                        .active(|s| s.opacity(0.75)),
+                    cx,
+                    Rc::new(WinBattery::open_bios_auth),
+                )
+            } else {
+                button.opacity(0.55)
+            };
+            div().flex().items_center().justify_end().child(button)
+        } else if auth_state == Auth::Authenticated {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    gpui::svg()
+                        .path("icons/circle-check.svg")
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .text_color(rgba(p.success)),
+                )
+                .child(self.value(auth))
+        } else {
+            self.value(auth).font_family(tokens::FONT_NUMBER)
+        };
+        let remaining = fresh
+            .and_then(|s| {
+                s.bios_controls
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case("Battery Remaining Time"))
+            })
+            .map_or("Unknown", |c| match c.current.as_str() {
+                "Enable" => "Enabled",
+                "Disable" => "Disabled",
+                "" => "Unknown",
+                other => other,
+            });
+        let mut rows = vec![
+            self.row("BIOS Authentication", description, control),
+            self.named_bios_control("Adaptive Battery Extender", status, app.busy, cx),
+            self.row(
+                "Battery Remaining Time",
+                "Reported by the service. This firmware setting is read-only.",
+                self.value(remaining.to_owned())
+                    .font_family(tokens::FONT_NUMBER),
+            ),
+        ];
+        if let Some(status) = fresh {
+            for control in &status.bios_controls {
+                if control.blocked_reason.is_none()
+                    && ![
+                        "Battery Care",
+                        "Adaptive Battery Extender",
+                        "Adaptive Battery Extender Status",
+                        "Battery Remaining Time",
+                    ]
+                    .iter()
+                    .any(|name| control.name.eq_ignore_ascii_case(name))
+                {
+                    rows.push(self.bios_control(control, status, app.busy, cx));
+                }
+            }
+        }
+        self.section("Advanced Settings", rows)
     }
 
     fn bios_control(
@@ -995,7 +1333,7 @@ impl Settings<'_> {
             let values = [off.to_owned(), on.to_owned()];
             let toggle = self.toggle(
                 &format!("bios-{id}"),
-                [off, on],
+                ["Disabled", "Enabled"],
                 selected,
                 blocked.is_some(),
                 cx,
@@ -1057,8 +1395,11 @@ impl Settings<'_> {
                 .pb(px(ROW_PADDING)),
             );
         }
-        if let Some(reason) = blocked.filter(|_| {
+        if let Some(reason) = blocked.filter(|reason| {
             !busy
+                && !(status.bios_authentication
+                    == winbattery_core::bios::BiosAuthentication::Required
+                    && reason == winbattery_core::bios::AUTH_REQUIRED)
                 && status.inventory_error.is_none()
                 && bios_controls::restore_block(Some(status)).is_none()
         }) {
@@ -1233,9 +1574,34 @@ fn contradiction_line(report: &ChargingReport) -> String {
     format!("Held, but {detail}")
 }
 
+/// The overlay button is the only progress report for authentication, so each
+/// attempt state must keep its own wording.
+fn bios_auth_label(state: BiosAuthState) -> &'static str {
+    match state {
+        BiosAuthState::Idle => "Authenticate",
+        BiosAuthState::Busy => "Authenticating…",
+        BiosAuthState::Success => "Authenticated",
+        BiosAuthState::Rejected => "Authentication failed",
+        BiosAuthState::Unconfirmed => "Unable to verify",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bios_auth_button_names_every_attempt_state() {
+        for (state, label) in [
+            (BiosAuthState::Idle, "Authenticate"),
+            (BiosAuthState::Busy, "Authenticating…"),
+            (BiosAuthState::Success, "Authenticated"),
+            (BiosAuthState::Rejected, "Authentication failed"),
+            (BiosAuthState::Unconfirmed, "Unable to verify"),
+        ] {
+            assert_eq!(bios_auth_label(state), label);
+        }
+    }
 
     #[test]
     fn bios_choices_keep_the_exact_firmware_spelling_and_order_off_first() {

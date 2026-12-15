@@ -48,7 +48,7 @@ const PHASE_INHIBIT: u8 = 0x04;
 const MODE_AUTO: u32 = 0x0000;
 const MODE_INHIBIT: u32 = 0x0500;
 
-const INVENTORY_TTL_MS: u64 = 5 * 60 * 1000;
+use winbattery_core::bios::INVENTORY_TTL_MS;
 const HEALTH_BUDGET: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
@@ -320,6 +320,7 @@ pub struct HpProvider {
     cimv2: WmiConnection,
     int_instance_path: String,
     cached_inventory: Option<(BiosInventory, u64)>,
+    bios_password: Option<winbattery_core::ipc::BiosPassword>,
     health_reader: HealthReader,
     power_instance: Option<String>,
 }
@@ -410,6 +411,7 @@ impl HpProvider {
             cimv2,
             int_instance_path,
             cached_inventory: None,
+            bios_password: None,
             health_reader: HealthReader::spawn(read_health_until),
             power_instance,
         })
@@ -641,7 +643,13 @@ impl HpProvider {
             .query("SELECT * FROM HP_BIOSEnumeration")
             .map_err(|e| ProviderError::Inventory(format!("HP_BIOSEnumeration: {e}")))?;
 
-        let edit_block_reason = bios_edit_block_reason(bios_wmi);
+        use winbattery_core::bios::BiosAuthentication as Auth;
+        let (mut authentication, edit_block_reason) = bios_authentication(bios_wmi);
+        if authentication != Auth::Required {
+            self.bios_password = None;
+        } else if self.bios_password.is_some() {
+            authentication = Auth::Authenticated;
+        }
         let mut settings = Vec::new();
         let mut seen = BTreeSet::new();
         for row in rows {
@@ -704,6 +712,7 @@ impl HpProvider {
             bios_version,
             settings,
             captured_at_ms: now,
+            authentication,
             edit_block_reason,
         };
         self.cached_inventory = Some((inventory.clone(), now));
@@ -840,7 +849,39 @@ impl ChargeControl for HpProvider {
     }
 
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
-        self.inventory(true)
+        let result = self.inventory(true);
+        if result.is_err() {
+            self.bios_password = None;
+            self.cached_inventory = None;
+        }
+        result
+    }
+
+    fn authenticate_bios(
+        &mut self,
+        password: winbattery_core::ipc::BiosPassword,
+    ) -> Result<(), BiosWriteError> {
+        let refused = || {
+            BiosWriteError::NotSubmitted(ProviderError::Write(
+                "No eligible BIOS authentication target".into(),
+            ))
+        };
+        if !password.valid() {
+            return Err(refused());
+        }
+        let before = self
+            .read_inventory()
+            .map_err(BiosWriteError::NotSubmitted)?;
+        let setting = before.authentication_target().ok_or_else(refused)?;
+        self.submit_bios_setting(&setting.name, &setting.current, Some(password.expose()))?;
+        let after = self.read_inventory().ok();
+        if !after.is_some_and(|after| after.authentication_target() == Some(setting)) {
+            return Err(BiosWriteError::Submitted(ProviderError::Write(
+                "BIOS authentication read-back not confirmed".into(),
+            )));
+        }
+        self.bios_password = Some(password);
+        Ok(())
     }
 
     fn write_bios_setting(
@@ -849,11 +890,29 @@ impl ChargeControl for HpProvider {
         expected_current: &str,
         value: &str,
     ) -> Result<(), BiosWriteError> {
-        let inventory = self.inventory(true).map_err(BiosWriteError::NotSubmitted)?;
+        let inventory = self
+            .read_inventory()
+            .map_err(BiosWriteError::NotSubmitted)?;
         let setting = inventory
             .resolve_edit(id, expected_current, value)
             .map_err(|error| BiosWriteError::NotSubmitted(ProviderError::Write(error)))?;
-        let name = setting.name.clone();
+        let password = self.bios_password.take();
+        let result =
+            self.submit_bios_setting(&setting.name, value, password.as_ref().map(|p| p.expose()));
+        if result.is_ok() {
+            self.bios_password = password;
+        }
+        result
+    }
+}
+
+impl HpProvider {
+    fn submit_bios_setting(
+        &mut self,
+        name: &str,
+        value: &str,
+        password: Option<&str>,
+    ) -> Result<(), BiosWriteError> {
         let bios = self.bios_wmi.as_ref().ok_or_else(|| {
             BiosWriteError::NotSubmitted(ProviderError::Unavailable(
                 "BIOS interface unavailable".into(),
@@ -869,11 +928,23 @@ impl ChargeControl for HpProvider {
             .spawn_instance()
             .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         parameters
-            .put_string("Name", &name)
+            .put_string("Name", name)
             .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
         parameters
             .put_string("Value", value)
             .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
+        if let Some(password) = password {
+            parameters
+                .put_string(
+                    "Password",
+                    &zeroize::Zeroizing::new(format!("<utf-16/>{password}")),
+                )
+                .map_err(|_| {
+                    BiosWriteError::NotSubmitted(ProviderError::Protocol(
+                        "BIOS credential parameter unavailable".into(),
+                    ))
+                })?;
+        }
         let rows = bios
             .query("SELECT __PATH FROM HP_BIOSSettingInterface")
             .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Unavailable(e.to_string())))?;
@@ -885,10 +956,12 @@ impl ChargeControl for HpProvider {
         let path = rows[0]
             .get_string("__PATH")
             .map_err(|e| BiosWriteError::NotSubmitted(ProviderError::Protocol(e.to_string())))?;
+        self.cached_inventory = None;
         let result = bios
             .exec_method(&path, "SetBIOSSetting", &parameters)
-            .map_err(|e| BiosWriteError::Submitted(ProviderError::Write(e.to_string())))?;
-        self.cached_inventory = None;
+            .map_err(|_| {
+                BiosWriteError::Submitted(ProviderError::Write("SetBIOSSetting call failed".into()))
+            })?;
         let code = result
             .get_u32("Return")
             .map_err(|e| BiosWriteError::Submitted(ProviderError::Write(e.to_string())))?;
@@ -931,8 +1004,11 @@ fn verify_profile(
     }
 }
 
-fn bios_edit_block_reason(bios: &WmiConnection) -> Option<String> {
-    let check = || -> Result<(), String> {
+fn bios_authentication(
+    bios: &WmiConnection,
+) -> (winbattery_core::bios::BiosAuthentication, Option<String>) {
+    use winbattery_core::bios::BiosAuthentication as Auth;
+    let check = || -> Result<Auth, String> {
         let class = bios
             .get_object("HP_BIOSSettingInterface")
             .map_err(|e| e.to_string())?;
@@ -942,23 +1018,37 @@ fn bios_edit_block_reason(bios: &WmiConnection) -> Option<String> {
         let passwords = bios
             .query("SELECT Name, IsSet FROM HP_BIOSPassword")
             .map_err(|e| e.to_string())?;
-        let states = passwords
-            .iter()
-            .map(|password| password.get_bool("IsSet").ok())
-            .collect::<Vec<_>>();
-        if let Some(reason) = authentication_block_reason(&states) {
-            return Err(reason);
-        }
-        Ok(())
+        Ok(authentication_state(passwords.iter().map(|row| {
+            (row.get_string("Name").ok(), row.get_bool("IsSet").ok())
+        })))
     };
-    check().err()
+    match check() {
+        Ok(state) => (state, None),
+        Err(error) => (Auth::Unknown, Some(error)),
+    }
 }
 
-fn authentication_block_reason(states: &[Option<bool>]) -> Option<String> {
-    if states.is_empty() || states.iter().any(|state| *state != Some(false)) {
-        Some("BIOS authentication is required or unknown; passwordless edits disabled".into())
-    } else {
-        None
+fn authentication_state(
+    states: impl Iterator<Item = (Option<String>, Option<bool>)>,
+) -> winbattery_core::bios::BiosAuthentication {
+    use winbattery_core::bios::BiosAuthentication as Auth;
+    let mut setup = None;
+    for (name, set) in states {
+        let (Some(name), Some(set)) = (name, set) else {
+            return Auth::Unknown;
+        };
+        if name.trim().eq_ignore_ascii_case("Setup Password") {
+            if setup.replace(set).is_some() {
+                return Auth::Unknown;
+            }
+        } else if name.trim().is_empty() || set {
+            return Auth::Unknown;
+        }
+    }
+    match setup {
+        Some(true) => Auth::Required,
+        Some(false) => Auth::NotRequired,
+        None => Auth::Unknown,
     }
 }
 
@@ -1530,9 +1620,29 @@ mod tests {
                 .is_some()
             );
         }
-        assert!(authentication_block_reason(&[Some(false)]).is_none());
-        assert!(authentication_block_reason(&[]).is_some());
-        assert!(authentication_block_reason(&[None]).is_some());
-        assert!(authentication_block_reason(&[Some(false), Some(true)]).is_some());
+    }
+
+    #[test]
+    fn only_unambiguous_setup_password_metadata_establishes_authentication() {
+        use winbattery_core::bios::BiosAuthentication as Auth;
+        let setup = |set| (Some("Setup Password".into()), set);
+        let other = |set| (Some("Power-On Password".into()), Some(set));
+        assert_eq!(
+            authentication_state([setup(Some(false))].into_iter()),
+            Auth::NotRequired
+        );
+        assert_eq!(
+            authentication_state([other(false), setup(Some(true))].into_iter()),
+            Auth::Required
+        );
+        for rows in [
+            vec![],
+            vec![setup(None)],
+            vec![other(false)],
+            vec![setup(Some(false)), other(true)],
+            vec![setup(Some(true)); 2],
+        ] {
+            assert_eq!(authentication_state(rows.into_iter()), Auth::Unknown);
+        }
     }
 }

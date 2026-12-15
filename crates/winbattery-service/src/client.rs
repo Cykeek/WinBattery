@@ -30,6 +30,12 @@ pub async fn request(request: &Request) -> io::Result<Response> {
 }
 
 fn require_completed_mutation(response: &Response, request: &Request) -> io::Result<()> {
+    if matches!(request, Request::AuthenticateBios { .. }) {
+        return match response {
+            Response::Ok => Ok(()),
+            _ => Err(io::Error::other("BIOS authentication was not confirmed")),
+        };
+    }
     if let Request::SetTelemetryCollection { enabled } = request {
         return match response {
             Response::TelemetryCollection { state, error: None }
@@ -99,6 +105,7 @@ fn is_mutation(request: &Request) -> bool {
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
             | Request::ApplyOnce
+            | Request::AuthenticateBios { .. }
             | Request::SetBiosSetting { .. }
     )
 }
@@ -107,6 +114,7 @@ async fn request_once(request: &Request) -> io::Result<Response> {
     let mut pipe = ClientOptions::new().open(PIPE_NAME)?;
     verify_service(&pipe)?;
     let bytes = serde_json::to_vec(request)
+        .map(zeroize::Zeroizing::new)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if bytes.is_empty() || bytes.len() > 1024 * 1024 {
         return Err(io::Error::new(
@@ -121,6 +129,7 @@ async fn request_once(request: &Request) -> io::Result<Response> {
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request write timed out"))??;
+    drop(bytes);
 
     let mut length = [0u8; 4];
     tokio::time::timeout(RESPONSE_TIMEOUT, pipe.read_exact(&mut length))
@@ -194,6 +203,13 @@ mod tests {
 
     #[test]
     fn mutation_requests_are_version_gated() {
+        let auth = Request::AuthenticateBios {
+            password: winbattery_core::ipc::BiosPassword::new("synthetic".into()),
+        };
+        assert!(is_mutation(&auth));
+        assert!(require_completed_mutation(&Response::Ok, &auth).is_ok());
+        assert!(require_completed_mutation(&Response::Pong, &auth).is_err());
+        assert!(require_completed_mutation(&Response::Ok, &Request::ApplyOnce).is_err());
         assert!(is_mutation(&Request::ApplyOnce));
         assert!(is_mutation(&Request::SetBiosSetting {
             id: "setting".into(),

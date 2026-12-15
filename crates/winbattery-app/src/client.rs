@@ -252,6 +252,16 @@ fn request_inner(request: &Request, probe: bool) -> Result<Response, DiagnosticE
     };
     let result = exchange_with_deadline(&mut pipe, request, timeout);
     match &result {
+        Ok(response) if matches!(request, Request::AuthenticateBios { .. }) => finish(
+            if matches!(response, Response::Ok) {
+                "ok"
+            } else {
+                "error"
+            },
+            None,
+            "BIOS authentication reply received".into(),
+            serde_json::json!({"stage":"exchange", "identity":identity}),
+        ),
         Ok(response) => finish(
             "ok",
             None,
@@ -264,7 +274,11 @@ fn request_inner(request: &Request, probe: bool) -> Result<Response, DiagnosticE
         Err(error) => finish(
             "error",
             Some(format!("{:?}", error.code)),
-            error.message.clone(),
+            if matches!(request, Request::AuthenticateBios { .. }) {
+                "BIOS authentication exchange failed".into()
+            } else {
+                error.message.clone()
+            },
             serde_json::json!({
                 "stage": "exchange",
                 "identity": identity,
@@ -287,6 +301,7 @@ pub(crate) fn request_name(request: &Request) -> &'static str {
         Request::ResolveConflict { .. } => "resolve_conflict",
         Request::RestoreAuto => "restore_auto",
         Request::ApplyOnce => "apply_once",
+        Request::AuthenticateBios { .. } => "authenticate_bios",
         Request::SetBiosSetting { .. } => "set_bios_setting",
         Request::ExportDiagnostics => "export_diagnostics",
     }
@@ -420,6 +435,7 @@ pub(crate) fn is_mutation(request: &Request) -> bool {
             | Request::ResolveConflict { .. }
             | Request::RestoreAuto
             | Request::ApplyOnce
+            | Request::AuthenticateBios { .. }
             | Request::SetBiosSetting { .. }
     )
 }
@@ -547,6 +563,7 @@ fn exchange(
     watchdog: &Watchdog,
 ) -> Result<Response, DiagnosticError> {
     let body = serde_json::to_vec(request)
+        .map(zeroize::Zeroizing::new)
         .map_err(|error| DiagnosticError::new(DiagnosticCode::InvalidRequest, error.to_string()))?;
     if body.is_empty() || body.len() > 1024 * 1024 {
         return Err(DiagnosticError::new(
@@ -560,6 +577,7 @@ fn exchange(
     watchdog.check()?;
     pipe.write_all(&body)
         .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
+    drop(body);
     watchdog.check()?;
     pipe.flush()
         .map_err(|error| DiagnosticError::new(DiagnosticCode::ConnectionLost, error.to_string()))?;
@@ -714,6 +732,18 @@ mod tests {
             Ok(Response::Pong)
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn authentication_request_log_excludes_input() {
+        let request = Request::AuthenticateBios {
+            password: winbattery_core::ipc::BiosPassword::new("fixture-marker".into()),
+        };
+        let fields = request_fields(&request, request_name(&request), is_mutation(&request));
+        assert_eq!(
+            fields,
+            serde_json::json!({"request":"authenticate_bios","mutation":true,"pipe":pipe_path()})
+        );
     }
 
     #[test]

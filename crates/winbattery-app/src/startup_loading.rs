@@ -557,7 +557,7 @@ pub(crate) fn first_status(
     match result {
         Ok(Response::Status(status)) => {
             crate::client::require_protocol(status.protocol_version)?;
-            Ok(status)
+            Ok(*status)
         }
         Ok(Response::Error { code, message }) => Err(DiagnosticError::new(
             code.unwrap_or(DiagnosticCode::Internal),
@@ -1395,11 +1395,11 @@ mod tests {
         })).unwrap();
         assert!(status.health.is_none());
         assert!(status.energy.is_none());
-        assert!(first_status(Ok(Response::Status(status.clone()))).is_ok());
+        assert!(first_status(Ok(Response::Status(Box::new(status.clone())))).is_ok());
         let mut incompatible = status;
         incompatible.protocol_version = 0;
         assert_eq!(
-            first_status(Ok(Response::Status(incompatible)))
+            first_status(Ok(Response::Status(Box::new(incompatible))))
                 .unwrap_err()
                 .code,
             DiagnosticCode::ProtocolMismatch

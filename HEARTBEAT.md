@@ -11,6 +11,7 @@ The owner selected Git-visible contracts. Share sanitized versions of the three 
 | --- | --- | --- | --- |
 | 2026-12-10 | Treat component energy intervals separately. Overlapping channels cannot establish per-app attribution or calibrated device watts. | Service telemetry checks | `energy-meter.md`, channel interval regression |
 | 2026-12-12 | Preserve gaps in the discharge baseline across AC and non-discharge intervals. | App Usage checks | `tidy-bugs.md`, discharge regression |
+| 2026-12-15 | Action buttons use exactly 8 px radius in Figma and code, never 6 and never more than 8. | Settings actions and overlays | `settings-r3.md`; Figma `252:622` |
 
 ## Confirmed constraints
 - 2026-12-12: Keep startup structure. Derive operation and failure wording from backend checks. Distinguish failed Ping from unavailable first status. See `startup-copy.md`.

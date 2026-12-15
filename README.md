@@ -75,10 +75,15 @@ The service inventories `root\HP\InstrumentedBIOS:HP_BIOSEnumeration` and uses
 metadata permits editing. Clients send setting IDs, expected current values and
 enumerated choices; raw WMI paths and method names are never accepted from clients.
 
-Unknown protection metadata, set or unreadable BIOS passwords, physical-presence
-requirements, prerequisites, hidden or read-only settings deny edits. LocalSystem
-does not bypass firmware authentication. Accepted changes require matching fresh
-read-back; settings requiring a reboot can remain unconfirmed. There is no retry.
+Unknown protection metadata, unreadable password state, physical-presence
+requirements, prerequisites, hidden or read-only settings deny edits. When a setup
+password is required, **Settings → Charging → Advanced Settings → Authenticate**
+submits the existing password with a same-value firmware write to an eligible
+battery setting and checks fresh read-back. Only the running service retains the
+credential for later edits. Restarting the service clears it. WinBattery never
+logs it or saves it to preferences. Passwordless systems need no authentication.
+Accepted edits require matching fresh read-back; settings requiring a reboot can
+remain unconfirmed. There is no automatic retry.
 
 Recommendations require setting-specific applicability, rationale and evidence.
 Without those, Settings displays **No verified recommendation**. This build has

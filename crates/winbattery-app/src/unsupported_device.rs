@@ -437,7 +437,7 @@ mod tests {
     fn status(state: SupportState, reported_at_ms: u64) -> StatusSnapshot {
         let mut status: StatusSnapshot = serde_json::from_str(
             r#"{
-            "protocol_version":7,"service_version":"test","provider":null,"state":null,
+            "protocol_version":8,"service_version":"test","provider":null,"state":null,
             "band_stop":80,"band_resume":75,"policy":"monitor_only","effective":"monitor",
             "conflict":{"state":"clear"},"bios_features":[],"last_error":null,"updated_at_ms":0
         }"#,

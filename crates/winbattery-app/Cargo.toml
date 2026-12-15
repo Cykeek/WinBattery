@@ -19,6 +19,7 @@ winbattery-core = { path = "../winbattery-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 gpui = "0.2.2"
 raw-window-handle = "0.6"
 windows.workspace = true

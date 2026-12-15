@@ -128,9 +128,13 @@ pub(super) fn conflict_actionable(status: &StatusSnapshot) -> bool {
 }
 
 pub(super) fn inventory_confirmed(status: &StatusSnapshot) -> bool {
+    let now = winbattery_core::now_ms();
     status.provider_error.is_none()
         && status.inventory_error.is_none()
-        && current_support(status, winbattery_core::now_ms())
+        && status.bios_captured_at_ms > 0
+        && status.bios_captured_at_ms <= now
+        && now - status.bios_captured_at_ms < winbattery_core::bios::INVENTORY_TTL_MS
+        && current_support(status, now)
 }
 
 pub(super) fn control_block(
@@ -146,6 +150,14 @@ pub(super) fn control_block(
                 .map(|error| format!("Inventory unavailable: {error}"))
         })
         .or_else(|| control.blocked_reason.clone())
+        .or_else(|| {
+            (!inventory_confirmed(status)).then(|| "Refresh BIOS inventory before editing.".into())
+        })
+        .or_else(|| match status.bios_authentication {
+            winbattery_core::bios::BiosAuthentication::Authenticated
+            | winbattery_core::bios::BiosAuthentication::NotRequired => None,
+            _ => Some("BIOS edit access unconfirmed.".into()),
+        })
         .or_else(|| {
             control
                 .current
@@ -294,12 +306,26 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "protocol_version": winbattery_core::ipc::PROTOCOL_VERSION, "service_version": "test", "provider": "fixture",
             "charge_support":{"state":"supported","reported_at_ms":now},
+            "bios_captured_at_ms":now,"bios_authentication":"not_required",
             "state":{"mode":"auto","percent":80,"percent_known":true,"ac_online":true,"charging":false,"discharging":false,"charge_rate_mw":0,"remaining_mwh":48000,"full_charge_mwh":60000,"windows_code":2,"bios":null,"read_at_ms":now},
             "band_stop": 80, "band_resume": 75, "policy": "always",
             "effective": "enforce", "conflict": {"state": "clear"}, "bios_features": [],
             "last_error": null, "updated_at_ms": now
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn fresh_battery_does_not_refresh_bios_inventory() {
+        let mut s = status();
+        for stamp in [
+            0,
+            s.updated_at_ms + 60_000,
+            s.updated_at_ms - winbattery_core::bios::INVENTORY_TTL_MS,
+        ] {
+            s.bios_captured_at_ms = stamp;
+            assert!(!inventory_confirmed(&s));
+        }
     }
 
     #[test]

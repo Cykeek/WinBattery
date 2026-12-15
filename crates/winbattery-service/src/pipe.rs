@@ -255,18 +255,15 @@ async fn handle_connection_with_read_timeout(
             "invalid request frame",
         ));
     }
-    crate::log::debug(
-        "ipc.frame_header",
-        format!("request frame length {length} bytes"),
-    );
 
-    let mut body = vec![0u8; length];
+    let mut body = zeroize::Zeroizing::new(vec![0u8; length]);
     tokio::time::timeout(read_timeout, pipe.read_exact(&mut body))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request body timed out"))??;
 
     let request: Request = serde_json::from_slice(&body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid request JSON"))?;
+    drop(body);
     let (request_name, request_fields) = request_summary(&request);
     crate::log::detailed(
         Level::Debug,
@@ -342,6 +339,7 @@ fn request_summary(request: &Request) -> (&'static str, serde_json::Value) {
         }
         Request::RestoreAuto => "restore_auto",
         Request::ApplyOnce => "apply_once",
+        Request::AuthenticateBios { .. } => "authenticate_bios",
         Request::SetBiosSetting { id, .. } => {
             fields.insert("setting_id".into(), serde_json::json!(id));
             "set_bios_setting"
@@ -380,6 +378,7 @@ async fn dispatch(request: Request, commands: &mpsc::SyncSender<Command>) -> Res
         Request::ResolveConflict { resolution } => Command::Resolve { resolution, reply },
         Request::RestoreAuto => Command::RestoreAuto { reply },
         Request::ApplyOnce => Command::ApplyOnce { reply },
+        Request::AuthenticateBios { password } => Command::AuthenticateBios { password, reply },
         Request::SetBiosSetting {
             id,
             expected_current,
@@ -459,6 +458,20 @@ mod tests {
 
     static TEST_PIPE_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn auth_log_only_records_operation() {
+        let request = Request::AuthenticateBios {
+            password: winbattery_core::ipc::BiosPassword::new("synthetic".into()),
+        };
+        assert_eq!(
+            request_summary(&request),
+            (
+                "authenticate_bios",
+                serde_json::json!({"request":"authenticate_bios"})
+            )
+        );
+    }
+
     #[tokio::test]
     async fn status_enrichment_reads_diagtrack_without_a_worker_mutation() {
         let (commands, receive) = mpsc::sync_channel(1);
@@ -473,7 +486,7 @@ mod tests {
             let Command::Status(reply) = receive.recv().unwrap() else {
                 panic!()
             };
-            reply.send(Response::Status(status)).unwrap();
+            reply.send(Response::Status(Box::new(status))).unwrap();
             assert!(matches!(
                 receive.recv_timeout(Duration::from_millis(100)),
                 Err(mpsc::RecvTimeoutError::Disconnected)

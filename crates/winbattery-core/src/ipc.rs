@@ -13,9 +13,43 @@ use crate::policy::{BiosPolicy, EffectiveMode};
 use crate::rate::RateSeries;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\WinBattery";
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BiosPassword(String);
+
+impl BiosPassword {
+    pub const MAX_BYTES: usize = 1024;
+
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.0.is_empty()
+            && self.0.len() <= Self::MAX_BYTES
+            && !self.0.chars().any(char::is_control)
+    }
+}
+
+impl Drop for BiosPassword {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for BiosPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Ping,
@@ -35,6 +69,9 @@ pub enum Request {
     },
     RestoreAuto,
     ApplyOnce,
+    AuthenticateBios {
+        password: BiosPassword,
+    },
     SetBiosSetting {
         id: String,
         expected_current: String,
@@ -48,8 +85,8 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Pong,
-    Status(StatusSnapshot),
-    Diagnostics(DiagnosticsSnapshot),
+    Status(Box<StatusSnapshot>),
+    Diagnostics(Box<DiagnosticsSnapshot>),
     TelemetryCollection {
         state: TelemetryCollection,
         error: Option<String>,
@@ -89,6 +126,10 @@ pub struct StatusSnapshot {
     pub inventory_error_code: Option<DiagnosticCode>,
     #[serde(default)]
     pub bios_controls: Vec<crate::bios::BiosControl>,
+    #[serde(default)]
+    pub bios_authentication: crate::bios::BiosAuthentication,
+    #[serde(default)]
+    pub bios_captured_at_ms: u64,
     #[serde(default)]
     pub inventory_error: Option<String>,
     #[serde(default)]
@@ -285,4 +326,31 @@ pub struct DiagnosticsSnapshot {
     pub inventory: Option<BiosInventory>,
     pub conflict_events: Vec<ConflictEventRecord>,
     pub provider_quirks: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bios_password_is_redacted_and_validated() {
+        let password = BiosPassword::new("hunter2".into());
+        assert_eq!(format!("{password:?}"), "[redacted]");
+        assert!(password.valid());
+        assert!(!BiosPassword::new(String::new()).valid());
+        assert!(!BiosPassword::new("a\nb".into()).valid());
+        assert!(!BiosPassword::new("x".repeat(1025)).valid());
+    }
+
+    #[test]
+    fn authenticate_request_serializes_password_but_never_logs_it() {
+        let request = Request::AuthenticateBios {
+            password: BiosPassword::new("hunter2".into()),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("authenticate_bios"));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Request::AuthenticateBios { .. }));
+        assert!(!format!("{request:?}").contains("hunter2"));
+    }
 }

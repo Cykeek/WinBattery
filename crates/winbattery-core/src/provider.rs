@@ -42,6 +42,14 @@ pub trait ChargeControl {
     /// Submit a mode; the serialized service independently verifies read-back.
     fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError>;
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError>;
+    fn authenticate_bios(
+        &mut self,
+        _password: crate::ipc::BiosPassword,
+    ) -> Result<(), BiosWriteError> {
+        Err(BiosWriteError::NotSubmitted(ProviderError::Unavailable(
+            "BIOS authentication is not supported by this provider".into(),
+        )))
+    }
     fn write_bios_setting(
         &mut self,
         _id: &str,

@@ -10,6 +10,7 @@ compile_error!(
 mod appicons;
 mod assets;
 mod bios_controls;
+mod bios_input;
 mod bootstrap;
 mod client;
 mod home_presentation;
@@ -59,6 +60,17 @@ use winbattery_core::rate::RateSeries;
 enum Page {
     Home,
     Settings,
+}
+
+/// What the BIOS authentication overlay is showing. The row itself keeps
+/// reading the service snapshot; this only covers the in-flight attempt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BiosAuthState {
+    Idle,
+    Busy,
+    Success,
+    Rejected,
+    Unconfirmed,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +172,15 @@ struct WinBattery {
     unsupported: unsupported_device::Gate,
     page: Page,
     settings_tab: SettingsTab,
+    bios_password: zeroize::Zeroizing<String>,
+    bios_input_focus: FocusHandle,
+    bios_auth_submit_focus: FocusHandle,
+    bios_auth_close_focus: FocusHandle,
+    bios_auth_error: Option<String>,
+    bios_auth_open: bool,
+    bios_auth_state: BiosAuthState,
+    bios_auth_epoch: u64,
+    bios_auth_focus_pending: bool,
     status: Option<StatusSnapshot>,
     error: Option<DiagnosticError>,
     replies: reply_order::ReplyOrder,
@@ -220,6 +241,15 @@ impl WinBattery {
             unsupported: unsupported_device::Gate::default(),
             page,
             settings_tab,
+            bios_password: Default::default(),
+            bios_input_focus: cx.focus_handle().tab_stop(true),
+            bios_auth_submit_focus: cx.focus_handle().tab_stop(true),
+            bios_auth_close_focus: cx.focus_handle().tab_stop(true),
+            bios_auth_error: None,
+            bios_auth_open: false,
+            bios_auth_state: BiosAuthState::Idle,
+            bios_auth_epoch: 0,
+            bios_auth_focus_pending: false,
             status: None,
             error: None,
             replies: reply_order::ReplyOrder::default(),
@@ -269,6 +299,9 @@ impl WinBattery {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.notification_window_active = window.is_window_active();
+                if !window.is_window_active() {
+                    this.bios_password = Default::default();
+                }
                 this.notifications.set_paused(
                     this.notification_hovered
                         || !this.notification_hovered_cards.is_empty()
@@ -441,7 +474,15 @@ impl WinBattery {
                     self.error = Some(error.clone());
                     Some(error.code)
                 } else {
-                    self.status = Some(status);
+                    if matches!(
+                        status.bios_authentication,
+                        winbattery_core::bios::BiosAuthentication::Authenticated
+                            | winbattery_core::bios::BiosAuthentication::NotRequired
+                    ) && bios_controls::inventory_confirmed(&status)
+                    {
+                        self.bios_auth_error = None;
+                    }
+                    self.status = Some(*status);
                     self.error = None;
                     None
                 }
@@ -542,6 +583,32 @@ impl WinBattery {
     ) {
         if matches!(request, Request::SetTelemetryCollection { .. }) {
             self.apply_telemetry_action(epoch, result, request);
+            return;
+        }
+        if matches!(request, Request::AuthenticateBios { .. }) {
+            match result {
+                Ok(Response::Ok) => {
+                    self.bios_auth_state = BiosAuthState::Success;
+                    self.bios_auth_error = None;
+                }
+                Ok(Response::Error {
+                    code: Some(Code::BiosEditRejected),
+                    ..
+                }) => {
+                    self.bios_auth_state = BiosAuthState::Rejected;
+                    self.bios_auth_error = Some("BIOS authentication was not accepted.".into());
+                    self.bios_password = Default::default();
+                    self.bios_auth_focus_pending = true;
+                }
+                _ => {
+                    self.bios_auth_state = BiosAuthState::Unconfirmed;
+                    self.bios_auth_error = Some(
+                        "Authentication was not confirmed. Check BIOS status before trying again."
+                            .into(),
+                    );
+                }
+            }
+            self.replies.finish_action(epoch, None);
             return;
         }
         let mutating = client::is_mutation(request);
@@ -721,12 +788,9 @@ impl WinBattery {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, request) = cx
                 .background_executor()
-                .spawn({
-                    let request = request.clone();
-                    async move { client::request(&request) }
-                })
+                .spawn(async move { (client::request(&request), request) })
                 .await;
 
             let accepted = this
@@ -736,6 +800,9 @@ impl WinBattery {
                     }
                     this.apply_action(epoch, result, &request);
                     this.busy = false;
+                    if this.bios_auth_state == BiosAuthState::Success {
+                        this.schedule_bios_auth_close(cx);
+                    }
                     cx.notify();
                     true
                 })
@@ -787,6 +854,23 @@ impl WinBattery {
 
     fn send(&mut self, request: Request, cx: &mut Context<Self>) {
         self.dispatch(request, cx, true);
+    }
+
+    /// A confirmed authentication closes its overlay after one beat, so the
+    /// success is readable. Reopening in the meantime bumps the epoch and wins.
+    fn schedule_bios_auth_close(&mut self, cx: &mut Context<Self>) {
+        let opened = self.bios_auth_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            this.update(cx, |this, cx| {
+                if this.bios_auth_epoch == opened && this.bios_auth_state == BiosAuthState::Success
+                {
+                    this.close_bios_auth(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_band(&mut self, stop: u8, cx: &mut Context<Self>) {
@@ -1006,7 +1090,7 @@ impl WinBattery {
                 this.startup_events = None;
                 let failure = match snapshot {
                     Some(Ok(status)) => {
-                        this.apply_status(Ok(Response::Status(status)));
+                        this.apply_status(Ok(Response::Status(Box::new(status))));
                         None
                     }
                     Some(Err(error)) => Some(error),
@@ -1451,6 +1535,12 @@ impl Render for WinBattery {
         let mut p = palette(dark);
         p.focus_ring = self.keyboard_focus.then_some(p.text);
         let page = self.page;
+        if page != Page::Settings
+            || self.settings_tab != SettingsTab::Charging
+            || !self.can_authenticate_bios()
+        {
+            self.bios_password = Default::default();
+        }
 
         // The client rect is the authority. The cached viewport is only as
         // fresh as the last resize GPUI was told about, and a DPI transition
@@ -1470,6 +1560,11 @@ impl Render for WinBattery {
         if !self.focus_seeded {
             self.focus_seeded = true;
             let focus = self.focus.clone();
+            cx.defer_in(window, move |_this, window, _cx| window.focus(&focus));
+        }
+        if self.bios_auth_focus_pending {
+            self.bios_auth_focus_pending = false;
+            let focus = self.bios_input_focus.clone();
             cx.defer_in(window, move |_this, window, _cx| window.focus(&focus));
         }
         TAB_STOP.store(0, Ordering::Relaxed);
@@ -1619,7 +1714,8 @@ impl Render for WinBattery {
                             }),
                     ),
             )
-            .child(self.notification_overlay(root_w, root_h, palette, window, cx));
+            .child(self.notification_overlay(root_w, root_h, palette, window, cx))
+            .child(self.bios_auth_overlay(palette, cx));
         startup_loading::handoff(self, home, root_w, root_h, p, window, cx)
     }
 }
@@ -3411,7 +3507,7 @@ fn primary_button(
         // owns that pixel: the button keeps its size and the ring costs nothing.
         .px(px(13.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(tokens::RADIUS_8))
         .border_1()
         .border_color(rgba(0x00000000))
         .text_size(px(12.0))

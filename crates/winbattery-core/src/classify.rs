@@ -175,6 +175,7 @@ mod tests {
             bios_version: "F.25".to_string(),
             settings,
             captured_at_ms: 0,
+            authentication: Default::default(),
             edit_block_reason: None,
         }
     }

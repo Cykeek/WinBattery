@@ -6185,6 +6185,7 @@ dependencies = [
  "serde_json",
  "winbattery-core",
  "windows 0.62.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -6194,6 +6195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -6208,6 +6210,7 @@ dependencies = [
  "winbattery-core",
  "windows 0.62.2",
  "windows-service",
+ "zeroize",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ winbattery-core = { path = "../winbattery-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 windows.workspace = true

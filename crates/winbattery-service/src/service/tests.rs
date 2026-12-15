@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
-use winbattery_core::bios::{BiosFeature, BiosFeatureKind, BiosInventory};
+use winbattery_core::bios::{BiosAuthentication, BiosFeature, BiosFeatureKind, BiosInventory};
+use winbattery_core::ipc::BiosPassword;
 use winbattery_core::provider::{BiosWriteError, ProviderError};
 
 #[test]
@@ -76,6 +77,8 @@ struct FakeProvider {
     fail_after_write: bool,
     inventory_error: bool,
     bios_inventory: Option<BiosInventory>,
+    auth_calls: usize,
+    auth_error: Option<BiosWriteError>,
     bios_writes: Vec<String>,
     ignore_bios_write: bool,
     bios_write_unavailable: bool,
@@ -133,8 +136,24 @@ impl ChargeControl for FakeProvider {
             bios_version: "test".into(),
             settings: vec![],
             captured_at_ms: now_ms(),
+            authentication: BiosAuthentication::NotRequired,
             edit_block_reason: None,
         })
+    }
+
+    fn authenticate_bios(
+        &mut self,
+        password: BiosPassword,
+    ) -> std::result::Result<(), BiosWriteError> {
+        self.auth_calls += 1;
+        assert!(password.expose() == AUTH_MARKER);
+        if let Some(error) = self.auth_error.take() {
+            return Err(error);
+        }
+        let inventory = self.bios_inventory.as_mut().unwrap();
+        assert!(inventory.authentication_target().is_some());
+        inventory.authentication = BiosAuthentication::Authenticated;
+        Ok(())
     }
 
     fn write_bios_setting(
@@ -204,6 +223,8 @@ impl FakeProvider {
             fail_after_write: false,
             inventory_error: false,
             bios_inventory: None,
+            auth_calls: 0,
+            auth_error: None,
             bios_writes: Vec::new(),
             ignore_bios_write: false,
             bios_write_unavailable: false,
@@ -1268,6 +1289,7 @@ fn bios_fixture() -> BiosInventory {
         board: String::new(),
         bios_version: String::new(),
         captured_at_ms: 0,
+        authentication: BiosAuthentication::NotRequired,
         edit_block_reason: None,
         settings: vec![winbattery_core::bios::BiosSetting {
             name: "Battery Care".into(),
@@ -1280,6 +1302,157 @@ fn bios_fixture() -> BiosInventory {
             edit_block_reason: None,
         }],
     }
+}
+
+const AUTH_MARKER: &str = "synthetic-auth-marker";
+
+fn locked_worker(policy: BiosPolicy) -> Worker<FakeProvider> {
+    let mut worker = worker(policy);
+    worker.provider.bios_inventory = Some(BiosInventory {
+        authentication: BiosAuthentication::Required,
+        ..bios_fixture()
+    });
+    worker.refresh_inventory(now_ms());
+    worker
+}
+
+fn authenticate(worker: &mut Worker<FakeProvider>, input: &str) -> Response {
+    response(worker, |reply| Command::AuthenticateBios {
+        password: BiosPassword::new(input.into()),
+        reply,
+    })
+}
+
+#[test]
+fn bios_auth_rejects_invalid_input_monitor_policy_and_stale_readings_before_provider() {
+    let mut stale = locked_worker(BiosPolicy::Always);
+    stale.last_state.as_mut().unwrap().read_at_ms = 0;
+    for (mut worker, input) in [
+        (locked_worker(BiosPolicy::Always), ""),
+        (locked_worker(BiosPolicy::Always), "invalid\n"),
+        (locked_worker(BiosPolicy::MonitorOnly), AUTH_MARKER),
+        (stale, AUTH_MARKER),
+    ] {
+        assert!(matches!(
+            authenticate(&mut worker, input),
+            Response::Error {
+                code: Some(Code::BiosEditRejected),
+                ..
+            }
+        ));
+        assert_eq!(worker.provider.auth_calls, 0);
+        assert!(worker.provider.bios_writes.is_empty());
+        assert_eq!(
+            worker.status().bios_authentication,
+            BiosAuthentication::Required
+        );
+    }
+}
+
+#[test]
+fn bios_auth_unlocks_edit_only_after_confirmation_then_reads_back() {
+    let mut worker = locked_worker(BiosPolicy::Always);
+    let status = worker.status();
+    assert_eq!(status.bios_authentication, BiosAuthentication::Required);
+    assert!(status.bios_controls[0].blocked_reason.is_some());
+    let edit = |reply| Command::SetBiosSetting {
+        id: status.bios_controls[0].id.clone(),
+        expected_current: "Enable".into(),
+        value: "Disable".into(),
+        reply,
+    };
+    let mut locked = locked_worker(BiosPolicy::Always);
+    assert!(failed(&response(&mut locked, edit)));
+    assert!(locked.provider.bios_writes.is_empty());
+    assert_eq!(locked.provider.auth_calls, 0);
+    assert!(matches!(
+        authenticate(&mut worker, AUTH_MARKER),
+        Response::Ok
+    ));
+    let status = worker.status();
+    assert_eq!(
+        status.bios_authentication,
+        BiosAuthentication::Authenticated
+    );
+    assert!(status.bios_controls[0].blocked_reason.is_none());
+    assert_eq!(status.bios_controls[0].current, "Enable");
+    assert!(worker.provider.bios_writes.is_empty());
+    assert!(succeeded(&response(&mut worker, edit)));
+    assert_eq!(worker.mutation.firmware, MutationStep::Succeeded);
+    assert_eq!(worker.mutation.read_back, MutationStep::Succeeded);
+    assert_eq!(worker.provider.auth_calls, 1);
+    assert_eq!(
+        worker.provider.bios_writes,
+        [status.bios_controls[0].id.clone()]
+    );
+    assert_eq!(worker.status().bios_controls[0].current, "Disable");
+}
+
+#[test]
+fn bios_auth_provider_success_without_inventory_confirmation_is_not_success() {
+    let mut worker = locked_worker(BiosPolicy::Always);
+    worker.provider.inventory_error = true;
+    assert!(failed(&authenticate(&mut worker, AUTH_MARKER)));
+    assert_eq!(worker.provider.auth_calls, 1);
+    let status = worker.status();
+    assert_eq!(status.bios_authentication, BiosAuthentication::Unknown);
+    assert!(status.inventory_error.is_some());
+    assert!(status.bios_controls.is_empty());
+}
+
+#[test]
+fn bios_auth_failure_redacts_provider_detail_from_reply_and_diagnostics() {
+    let mut worker = locked_worker(BiosPolicy::Always);
+    worker.provider.auth_error = Some(BiosWriteError::NotSubmitted(ProviderError::Write(
+        AUTH_MARKER.into(),
+    )));
+    let result = authenticate(&mut worker, AUTH_MARKER);
+    assert!(matches!(
+        result,
+        Response::Error {
+            code: Some(Code::BiosEditRejected),
+            ..
+        }
+    ));
+    let wire = serde_json::to_string(&(result, worker.diagnostics())).unwrap();
+    assert!(!wire.contains(AUTH_MARKER));
+    assert_eq!(worker.provider.auth_calls, 1);
+    assert!(worker.write_uncertain.is_none());
+    let status = worker.status();
+    assert_eq!(status.bios_authentication, BiosAuthentication::Required);
+    assert!(status.bios_controls[0].blocked_reason.is_some());
+}
+
+#[test]
+fn bios_auth_submitted_uncertainty_blocks_resubmission_and_retry_never_replays() {
+    let mut worker = locked_worker(BiosPolicy::Always);
+    worker.provider.auth_error = Some(BiosWriteError::Submitted(ProviderError::Write(
+        AUTH_MARKER.into(),
+    )));
+    let result = authenticate(&mut worker, AUTH_MARKER);
+    assert!(matches!(
+        result,
+        Response::Error {
+            code: Some(Code::BiosWriteUncertain),
+            ..
+        }
+    ));
+    let wire = serde_json::to_string(&(result, worker.diagnostics())).unwrap();
+    assert!(!wire.contains(AUTH_MARKER));
+    let status = worker.status();
+    assert_eq!(status.provider_error_code, Some(Code::BiosWriteUncertain));
+    assert_eq!(
+        status.effective,
+        winbattery_core::policy::EffectiveMode::Monitor
+    );
+    assert!(failed(&authenticate(&mut worker, AUTH_MARKER)));
+    worker.resolve(ConflictResolution::Retry).unwrap();
+    assert_eq!(worker.provider.auth_calls, 1);
+    assert!(worker.provider.bios_writes.is_empty());
+    assert_eq!(
+        worker.status().bios_authentication,
+        BiosAuthentication::Required
+    );
 }
 
 #[test]

@@ -1,5 +1,18 @@
 use serde::{Deserialize, Serialize};
 
+pub const INVENTORY_TTL_MS: u64 = 5 * 60 * 1000;
+pub const AUTH_REQUIRED: &str = "BIOS authentication required";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiosAuthentication {
+    #[default]
+    Unknown,
+    NotRequired,
+    Required,
+    Authenticated,
+}
+
 /// One named setting from `root\HP\InstrumentedBIOS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiosSetting {
@@ -23,6 +36,8 @@ pub struct BiosInventory {
     pub bios_version: String,
     pub settings: Vec<BiosSetting>,
     pub captured_at_ms: u64,
+    #[serde(default)]
+    pub authentication: BiosAuthentication,
     #[serde(default = "unknown_editability")]
     pub edit_block_reason: Option<String>,
 }
@@ -80,6 +95,32 @@ impl BiosSetting {
 }
 
 impl BiosInventory {
+    fn edit_block(&self) -> Option<String> {
+        self.edit_block_reason
+            .clone()
+            .or_else(|| match self.authentication {
+                BiosAuthentication::Required => Some(AUTH_REQUIRED.into()),
+                BiosAuthentication::Unknown => Some("BIOS authentication unknown".into()),
+                BiosAuthentication::Authenticated | BiosAuthentication::NotRequired => None,
+            })
+    }
+
+    /// Authentication may only re-submit the exact current value. Keep all
+    /// inventory and setting constraints other than pending authentication.
+    pub fn authentication_target(&self) -> Option<&BiosSetting> {
+        if self.authentication != BiosAuthentication::Required || self.edit_block_reason.is_some() {
+            return None;
+        }
+        self.named().find(|s| {
+            s.validate_edit(&s.current, &s.current).is_ok()
+                && self
+                    .named()
+                    .filter(|other| other.name.eq_ignore_ascii_case(&s.name))
+                    .count()
+                    == 1
+        })
+    }
+
     pub fn controls(&self) -> Vec<BiosControl> {
         self.named()
             .filter(|s| s.display_in_ui && crate::classify::is_battery_related(&s.name))
@@ -89,8 +130,7 @@ impl BiosInventory {
                 current: s.current.clone(),
                 possible: s.possible.clone(),
                 blocked_reason: self
-                    .edit_block_reason
-                    .clone()
+                    .edit_block()
                     .or_else(|| s.validate_edit(&s.current, &s.current).err()),
                 recommendation: None,
             })
@@ -103,8 +143,8 @@ impl BiosInventory {
         expected_current: &str,
         value: &str,
     ) -> Result<&BiosSetting, String> {
-        if let Some(reason) = &self.edit_block_reason {
-            return Err(reason.clone());
+        if let Some(reason) = self.edit_block() {
+            return Err(reason);
         }
         let mut matches = self.named().filter(|s| s.id() == id);
         let setting = matches.next().ok_or("Unknown BIOS setting ID")?;
@@ -166,6 +206,7 @@ mod tests {
             board: String::new(),
             bios_version: String::new(),
             captured_at_ms: 0,
+            authentication: BiosAuthentication::NotRequired,
             edit_block_reason: None,
             settings: vec![BiosSetting {
                 name: "Battery Care".into(),
@@ -177,6 +218,35 @@ mod tests {
                 display_in_ui: true,
                 edit_block_reason: None,
             }],
+        }
+    }
+
+    #[test]
+    fn authentication_preserves_metadata_blocks_and_refuses_ambiguous_targets() {
+        let mut inv = inventory();
+        assert!(inv.authentication_target().is_none());
+        inv.authentication = BiosAuthentication::Required;
+        assert_eq!(inv.authentication_target(), inv.settings.first());
+        inv.edit_block_reason = Some("blocked".into());
+        assert!(inv.authentication_target().is_none());
+        inv.edit_block_reason = None;
+        inv.settings[0].read_only = true;
+        assert!(inv.authentication_target().is_none());
+        inv.settings[0].read_only = false;
+        inv.settings.push(inv.settings[0].clone());
+        assert!(inv.authentication_target().is_none());
+    }
+
+    #[test]
+    fn protected_or_unverified_inventory_never_authorizes_an_edit_by_omission() {
+        let mut inv = inventory();
+        for auth in [BiosAuthentication::Unknown, BiosAuthentication::Required] {
+            inv.authentication = auth;
+            assert!(inv.controls()[0].blocked_reason.is_some());
+            assert!(
+                inv.resolve_edit(&inv.settings[0].id(), "Enable", "Disable")
+                    .is_err()
+            );
         }
     }
 

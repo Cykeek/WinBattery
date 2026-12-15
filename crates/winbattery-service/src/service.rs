@@ -55,6 +55,10 @@ pub enum Command {
     ApplyOnce {
         reply: oneshot::Sender<Response>,
     },
+    AuthenticateBios {
+        password: winbattery_core::ipc::BiosPassword,
+        reply: oneshot::Sender<Response>,
+    },
     SetBiosSetting {
         id: String,
         expected_current: String,
@@ -395,7 +399,7 @@ impl<P: ChargeControl> Worker<P> {
         self.last_error = None;
         self.last_error_code = None;
 
-        if now.saturating_sub(self.inventory_at_ms) > 5 * 60 * 1000 {
+        if now.saturating_sub(self.inventory_at_ms) >= winbattery_core::bios::INVENTORY_TTL_MS {
             self.refresh_inventory(now);
         }
 
@@ -880,10 +884,16 @@ impl<P: ChargeControl> Worker<P> {
                 .provider_error
                 .clone()
                 .or_else(|| self.write_uncertain.clone()),
+            bios_captured_at_ms: self.inventory.as_ref().map_or(0, |i| i.captured_at_ms),
             bios_controls: self
                 .inventory
                 .as_ref()
                 .map(|i| i.controls())
+                .unwrap_or_default(),
+            bios_authentication: self
+                .inventory
+                .as_ref()
+                .map(|i| i.authentication)
                 .unwrap_or_default(),
             charging: self.charging_report.clone(),
             rate: self.rates.series(),
@@ -1010,6 +1020,7 @@ impl<P: ChargeControl> Worker<P> {
             | Command::Resolve { reply, .. }
             | Command::RestoreAuto { reply }
             | Command::ApplyOnce { reply }
+            | Command::AuthenticateBios { reply, .. }
             | Command::SetBiosSetting { reply, .. }
             | Command::Export { reply } => reply.is_closed(),
             Command::Shutdown => false,
@@ -1027,10 +1038,10 @@ impl<P: ChargeControl> Worker<P> {
         self.mutation = empty_mutation();
         match command {
             Command::Status(reply) => {
-                let _ = reply.send(Response::Status(self.status()));
+                let _ = reply.send(Response::Status(Box::new(self.status())));
             }
             Command::Diagnostics(reply) => {
-                let _ = reply.send(Response::Diagnostics(self.diagnostics()));
+                let _ = reply.send(Response::Diagnostics(Box::new(self.diagnostics())));
             }
             Command::SetBand { stop, reply } => {
                 let result = self
@@ -1105,6 +1116,10 @@ impl<P: ChargeControl> Worker<P> {
                 let response = self.mutation_response(result);
                 let _ = reply.send(response);
             }
+            Command::AuthenticateBios { password, reply } => {
+                let result = self.authenticate_bios(password);
+                let _ = reply.send(result);
+            }
             Command::Export { reply } => match self.export() {
                 Ok(path) => {
                     let _ = reply.send(Response::Exported { path });
@@ -1120,7 +1135,46 @@ impl<P: ChargeControl> Worker<P> {
         }
     }
 
-    fn set_bios_setting(&mut self, id: &str, expected_current: &str, value: &str) -> Result<()> {
+    fn authenticate_bios(&mut self, password: winbattery_core::ipc::BiosPassword) -> Response {
+        use winbattery_core::bios::BiosAuthentication::Authenticated;
+        let failure = |message: &str| Response::Error {
+            message: message.into(),
+            code: Some(Code::BiosEditRejected),
+        };
+        if !password.valid()
+            || self.bios_write_gate().is_err()
+            || !self.status().reading_is_current(now_ms())
+        {
+            return failure("BIOS authentication is unavailable or the password is invalid.");
+        }
+        let result = self.provider.authenticate_bios(password);
+        self.refresh_inventory(now_ms());
+        if matches!(result, Err(BiosWriteError::Submitted(_))) {
+            self.write_uncertain = Some(
+                "BIOS authentication write outcome not confirmed; check firmware before retrying"
+                    .into(),
+            );
+            self.write_uncertain_code = Some(Code::BiosWriteUncertain);
+            return Response::Error {
+                message:
+                    "Firmware did not confirm BIOS authentication. Check firmware before retrying."
+                        .into(),
+                code: Some(Code::BiosWriteUncertain),
+            };
+        }
+        if result.is_ok()
+            && self
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.authentication == Authenticated)
+        {
+            Response::Ok
+        } else {
+            failure("BIOS authentication could not be confirmed.")
+        }
+    }
+
+    fn bios_write_gate(&self) -> Result<()> {
         if self.engine.policy() == BiosPolicy::MonitorOnly
             || self.engine.is_degraded()
             || self.provider_error.is_some()
@@ -1137,6 +1191,11 @@ impl<P: ChargeControl> Worker<P> {
                 Code::PolicyBlocked
             });
         }
+        Ok(())
+    }
+
+    fn set_bios_setting(&mut self, id: &str, expected_current: &str, value: &str) -> Result<()> {
+        self.bios_write_gate()?;
         if id.len() > 1024 || expected_current.len() > 1024 || value.len() > 1024 {
             return Err(anyhow::anyhow!("BIOS edit exceeds input limits"))
                 .context(Code::BiosEditRejected);
@@ -1159,6 +1218,7 @@ impl<P: ChargeControl> Worker<P> {
             .write_bios_setting(id, expected_current, value)
         {
             Err(BiosWriteError::NotSubmitted(error)) => {
+                self.refresh_inventory(now_ms());
                 let code = match error {
                     ProviderError::Unavailable(_) | ProviderError::Unsupported(_) => {
                         Code::ProviderUnavailable
@@ -1173,6 +1233,7 @@ impl<P: ChargeControl> Worker<P> {
                     .context("BIOS write was not submitted"));
             }
             Err(BiosWriteError::Submitted(error)) => {
+                self.refresh_inventory(now_ms());
                 self.mutation.firmware = MutationStep::Unknown;
                 self.write_uncertain = Some(format!("BIOS write outcome unknown: {error}"));
                 self.write_uncertain_code = Some(Code::BiosWriteUncertain);
@@ -1374,6 +1435,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Resolve { .. } => "resolve_conflict",
         Command::RestoreAuto { .. } => "restore_auto",
         Command::ApplyOnce { .. } => "apply_once",
+        Command::AuthenticateBios { .. } => "authenticate_bios",
         Command::SetBiosSetting { .. } => "set_bios_setting",
         Command::Export { .. } => "export_diagnostics",
         Command::Shutdown => "shutdown",

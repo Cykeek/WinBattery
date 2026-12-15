@@ -74,6 +74,18 @@ impl ChargeControl for Provider {
         }
     }
 
+    fn authenticate_bios(
+        &mut self,
+        password: winbattery_core::ipc::BiosPassword,
+    ) -> Result<(), BiosWriteError> {
+        match self {
+            Self::Hp(provider) => provider.authenticate_bios(password),
+            _ => Err(BiosWriteError::NotSubmitted(ProviderError::Unavailable(
+                "BIOS interface unavailable".into(),
+            ))),
+        }
+    }
+
     fn write_bios_setting(
         &mut self,
         id: &str,
