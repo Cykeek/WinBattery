@@ -152,9 +152,7 @@ fn tracked_text(text: &str, width: f32, window: &gpui::Window) -> (Div, f32) {
 }
 
 fn design_font() -> gpui::Font {
-    let mut font = gpui::font(tokens::FONT_TEXT);
-    font.features = gpui::FontFeatures(std::sync::Arc::new(vec![("kern".into(), 1)]));
-    font
+    crate::assets::design_font(tokens::FONT_TEXT)
 }
 
 fn wrap_words(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {

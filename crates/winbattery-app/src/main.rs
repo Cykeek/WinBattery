@@ -19,6 +19,7 @@ mod notification_view;
 mod notifications;
 mod prefs;
 mod reply_order;
+mod settings;
 mod single;
 mod startup_loading;
 mod startup_snapshot;
@@ -45,12 +46,13 @@ use gpui::{
 };
 use home_presentation::{HomePresentation, HomeValues, health_values};
 use prefs::{ExitBehavior, UiScale};
-use winbattery_core::charging::{ChargeFlow, ChargingReport, Signal};
+use settings::SettingsTab;
+use winbattery_core::charging::ChargeFlow;
 use winbattery_core::conflict::{ConflictResolution, ConflictState};
 use winbattery_core::devlog::Level;
 use winbattery_core::error_codes::{DiagnosticCode as Code, DiagnosticError};
 use winbattery_core::ipc::{MutationOutcome, RecordState, Request, Response, StatusSnapshot};
-use winbattery_core::policy::{BiosPolicy, EffectiveMode};
+use winbattery_core::policy::EffectiveMode;
 use winbattery_core::rate::RateSeries;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,6 +159,7 @@ fn lighten(color: u32, amount: f32) -> u32 {
 struct WinBattery {
     unsupported: unsupported_device::Gate,
     page: Page,
+    settings_tab: SettingsTab,
     status: Option<StatusSnapshot>,
     error: Option<DiagnosticError>,
     replies: reply_order::ReplyOrder,
@@ -205,10 +208,18 @@ impl WinBattery {
             Ok("settings") => Page::Settings,
             _ => Page::Home,
         };
+        // Capture seam: BG_SETTINGS_TAB pins the initial tab so each screen
+        // can be screenshotted without synthesising clicks.
+        let settings_tab = std::env::var("BG_SETTINGS_TAB")
+            .ok()
+            .as_deref()
+            .and_then(SettingsTab::from_env)
+            .unwrap_or(SettingsTab::General);
 
         let mut app = Self {
             unsupported: unsupported_device::Gate::default(),
             page,
+            settings_tab,
             status: None,
             error: None,
             replies: reply_order::ReplyOrder::default(),
@@ -348,15 +359,6 @@ impl WinBattery {
                 "app.ui_scale_failed",
                 "window adapter could not be installed",
             );
-        }
-        // Capture-only seam: the segmented control cannot be clicked from a
-        // script, so this runs its handler to prove the persist-and-apply path.
-        if let Ok(value) = std::env::var("BG_SET_EXIT") {
-            let behavior = match value.as_str() {
-                "exit" => ExitBehavior::Exit,
-                _ => ExitBehavior::Tray,
-            };
-            app.set_exit_behavior(behavior, cx);
         }
         if client::private_capture() {
             if let Ok(stop) = std::env::var("BG_CONFIRM_STOP")
@@ -830,18 +832,20 @@ impl WinBattery {
     }
 
     fn restore_confirmation(&mut self) {
-        self.sync_popup(notifications::Topic::Decision, Some("Return charge control to HP firmware? Only the service writes the firmware and confirms the result.".into()), Some(notifications::NoticeAction::Restore));
-    }
-
-    fn set_policy(&mut self, policy: BiosPolicy, cx: &mut Context<Self>) {
-        self.send(Request::SetPolicy { policy }, cx);
+        self.sync_popup(
+            notifications::Topic::Decision,
+            Some("Return charge control to HP firmware? The service must save Battery Limit as disabled first. If the firmware step fails after that, the limit stays off.".into()),
+            Some(notifications::NoticeAction::Restore),
+        );
     }
 
     fn retry_firmware(&mut self, cx: &mut Context<Self>) {
-        if self
-            .status
-            .as_ref()
-            .is_some_and(bios_controls::retry_available)
+        if self.startup == Startup::Ready
+            && !self.busy
+            && self
+                .status
+                .as_ref()
+                .is_some_and(bios_controls::retry_available)
         {
             self.send(
                 Request::ResolveConflict {
@@ -853,7 +857,15 @@ impl WinBattery {
     }
 
     fn resolve(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
-        self.send(Request::ResolveConflict { resolution }, cx);
+        if self.startup == Startup::Ready
+            && !self.busy
+            && self
+                .status
+                .as_ref()
+                .is_some_and(bios_controls::conflict_actionable)
+        {
+            self.send(Request::ResolveConflict { resolution }, cx);
+        }
     }
 
     fn restore(&mut self, cx: &mut Context<Self>) {
@@ -871,18 +883,11 @@ impl WinBattery {
     }
 
     fn preference_notice(&mut self, error: Option<String>) {
-        let failed = error.is_some();
-        self.notifications.push(
-            "App preferences".into(),
-            error.unwrap_or_else(|| "App preferences saved.".into()),
-            None,
-            if failed {
-                notifications::Severity::Warning
-            } else {
-                notifications::Severity::Success
-            },
+        // The selected control shows success. Stacked confirmations hide it at 200%.
+        self.sync_popup(
+            notifications::Topic::Preferences,
+            error,
             Some(notifications::NoticeAction::Acknowledge),
-            Instant::now(),
         );
     }
 
@@ -1145,7 +1150,7 @@ impl WinBattery {
                         .gap(px(5.0))
                         .pl(px(12.0))
                         .child(txt("WinBattery", 18, p.text).font_weight(FontWeight::MEDIUM))
-                        .child(mono_text("A Home of battery tweaks", 12, p.muted)),
+                        .child(body_text("A Home of battery tweaks", 12, p.muted)),
                 )
         };
         let status_dot = div()
@@ -1218,7 +1223,7 @@ impl WinBattery {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .pt(px(17.0))
+                            .pt(px(if m.rail { tokens::SPACING_17 } else { 15.0 }))
                             .flex_1()
                             .child(asset_nav_item(
                                 "Home",
@@ -1428,303 +1433,6 @@ impl WinBattery {
                 }),
         )
     }
-
-    fn settings(&self, m: &Metrics, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut cards: Vec<Div> = Vec::new();
-        cards.push(telemetry_collection::settings_card(self, p, cx));
-
-        cards.push(card(p).child(div().flex().flex_col().gap_3()
-            .child(txt("Interface scale", 14, p.text).font_weight(FontWeight::MEDIUM))
-            .child(txt("Independent of Windows scaling. 100% uses physical pixels.", 11, p.muted))
-            .child(div().flex().flex_wrap().gap_2().children(UiScale::ALL.into_iter().map(|scale| {
-                let selected = scale == self.preferences.ui_scale;
-                let choose = move |this: &mut WinBattery, window: &mut Window, cx: &mut Context<WinBattery>| this.set_ui_scale(scale, window, cx);
-                div().id(ElementId::Name(format!("scale-{}",scale.percent()).into()))
-                    .tab_index(next_tab()).px(px(12.0)).py(px(6.0)).rounded(px(6.0)).border_1()
-                    .border_color(rgba(if selected {p.accent} else {p.border}))
-                    .text_size(px(12.0)).font_weight(FontWeight::MEDIUM).cursor_pointer()
-                    .map(|button| focus_ring(button, p))
-                    .active(|style| style.opacity(0.75))
-                    .when(selected, |this| this.bg(rgba(p.accent)).text_color(rgba(p.accent_text)))
-                    .when(!selected, |this| this.bg(rgba(p.surface)).text_color(rgba(p.text)).hover(move |style| style.bg(rgba(p.surface_hover))))
-                    .child(format!("{}%", scale.percent()))
-                    .on_click(cx.listener(move |this, _, window, cx| choose(this, window, cx)))
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                        if activation_key(&event.keystroke.key) { choose(this,window,cx); }
-                    }))
-            })))));
-
-        let service_state = match &self.startup {
-            Startup::Starting => "Starting",
-            Startup::Stopped(_) => "Not running",
-            Startup::Failed(_) => "Setup needs attention",
-            Startup::Unresponsive(_) => "Not responding",
-            Startup::Ready if self.status.is_some() => "Running",
-            Startup::Ready
-                if self
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| !notifications::service_unresponsive(error.code)) =>
-            {
-                "Response needs attention"
-            }
-            Startup::Ready => "Not responding",
-        };
-
-        cards.push(
-            card(p).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(txt("Service", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(status_row("Status", service_state.to_string(), p))
-                    .when_some(self.status.as_ref(), |this, status| {
-                        let codes = status.diagnostic_codes(winbattery_core::now_ms());
-                        this.when(!codes.is_empty(), |this| {
-                            this.child(status_row(
-                                "Diagnostic codes",
-                                codes
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                                p,
-                            ))
-                        })
-                    })
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(status_row("Last error", error.to_string(), p))
-                    })
-                    .child(div().flex().items_center().gap_2().pt(px(4.0)).child(
-                        secondary_button("Refresh now", p, cx, self.busy, |this, cx| {
-                            this.refresh(cx)
-                        }),
-                    )),
-            ),
-        );
-
-        if let Some(status) = self.status.as_ref() {
-            cards.push(
-                card(p).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(txt("Firmware", 14, p.text).font_weight(FontWeight::MEDIUM))
-                        .child(status_row(
-                            "Provider",
-                            status
-                                .provider
-                                .clone()
-                                .unwrap_or_else(|| "none".to_string()),
-                            p,
-                        ))
-                        .child(status_row("Version", status.service_version.clone(), p))
-                        .child(status_row(
-                            "Band",
-                            format!(
-                                "Stop {}% · resume {}%",
-                                status.band_stop, status.band_resume
-                            ),
-                            p,
-                        ))
-                        .child(status_row(
-                            "Policy",
-                            policy_name(status.policy).to_string(),
-                            p,
-                        ))
-                        .child(status_row(
-                            "Effective",
-                            effective_name(status).to_string(),
-                            p,
-                        ))
-                        .when_some(status.last_error.clone(), |this, error| {
-                            this.child(status_row("Last error", error, p))
-                        }),
-                ),
-            );
-
-            cards.push(bios_card(status, self.busy, p, cx));
-
-            let report = &status.charging;
-            let ac = status
-                .state
-                .as_ref()
-                .map(|state| state.ac_online)
-                .unwrap_or(false);
-            let bit = status
-                .state
-                .as_ref()
-                .map(|state| state.charging)
-                .unwrap_or(false);
-            let adapter_text = if ac { "attached" } else { "not attached" };
-            let bit_text = if bit { "charging" } else { "not charging" };
-            cards.push(
-                card(p).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(txt("Charging sources", 14, p.text).font_weight(FontWeight::MEDIUM))
-                        .when(status.state.is_none(), |this| {
-                            this.child(txt("No reading yet.", 11, p.muted))
-                        })
-                        .when(
-                            !status.reading_is_current(winbattery_core::now_ms())
-                                && status.state.is_some(),
-                            |this| {
-                                this.child(txt(
-                                    "Last reading only; current battery state is unavailable.",
-                                    11,
-                                    p.warning,
-                                ))
-                            },
-                        )
-                        .when(status.state.is_some(), |this| {
-                            this.child(status_row("Adapter", adapter_text.to_string(), p))
-                                .child(status_row("Firmware bit", bit_text.to_string(), p))
-                                .child(status_row(
-                                    "Windows",
-                                    windows_word(report.windows_code, ac).to_string(),
-                                    p,
-                                ))
-                                .child(status_row("Capacity trend", trend_line(report), p))
-                                .when(report.contradicted, |this| {
-                                    this.child(status_row(
-                                        "Conflict",
-                                        contradiction_line(report),
-                                        p,
-                                    ))
-                                })
-                        })
-                        .child(txt(
-                            "Reported measurements only. This card never writes firmware.",
-                            11,
-                            p.muted,
-                        )),
-                ),
-            );
-
-            cards.push(bios_controls::controls_card(self, status, p, cx));
-        }
-
-        if let Some(outcome) = &self.mutation {
-            cards.push(bios_controls::outcome_card(outcome, p));
-        }
-
-        let restore_block = bios_controls::restore_block(self.status.as_ref());
-        let restore_disabled =
-            self.busy || self.startup != Startup::Ready || restore_block.is_some();
-        cards.push(
-            card(p).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(txt("Diagnostics", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(txt(
-                        "Export a redacted bundle with the BIOS inventory and conflict log.",
-                        11,
-                        p.muted,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(secondary_button(
-                                "Export JSON",
-                                p,
-                                cx,
-                                self.busy,
-                                |this, cx| this.export(cx),
-                            ))
-                            .child(secondary_button(
-                                "Restore firmware auto",
-                                p,
-                                cx,
-                                restore_disabled,
-                                |this, cx| {
-                                    this.restore_confirmation();
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .when_some(restore_block, |this, reason| {
-                        this.child(txt(reason, 11, p.muted))
-                    }),
-            ),
-        );
-
-        cards.push(
-            card(p).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(txt("Closing the window", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(txt(
-                        "Closing the app does not change service policy.",
-                        11,
-                        p.muted,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(exit_button(
-                                "Keep running in the tray",
-                                ExitBehavior::Tray,
-                                self.preferences.exit_behavior,
-                                p,
-                                cx,
-                            ))
-                            .child(exit_button(
-                                "Exit WinBattery",
-                                ExitBehavior::Exit,
-                                self.preferences.exit_behavior,
-                                p,
-                                cx,
-                            )),
-                    ),
-            ),
-        );
-
-        cards.push(
-            card(p).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(txt("WinBattery", 14, p.text).font_weight(FontWeight::MEDIUM))
-                    .child(txt(
-                        "Provider support and write capability are reported by the service.",
-                        11,
-                        p.muted,
-                    ))
-                    .child(txt(
-                        "The service writes firmware as LocalSystem. The app never does.",
-                        11,
-                        p.muted,
-                    )),
-            ),
-        );
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(m.gap))
-            .w_full()
-            .child(page_title(
-                "Settings",
-                "Firmware behavior, diagnostics, and recovery.",
-                p,
-            ))
-            .child(flow(cards, m.columns, m.gap))
-    }
 }
 
 impl Render for WinBattery {
@@ -1758,7 +1466,7 @@ impl Render for WinBattery {
                 (f32::from(viewport.width), f32::from(viewport.height))
             }
         };
-        let mut m = Metrics::new(root_w, root_h);
+        let m = Metrics::new(root_w, root_h);
         if !self.focus_seeded {
             self.focus_seeded = true;
             let focus = self.focus.clone();
@@ -1793,9 +1501,7 @@ impl Render for WinBattery {
                 .bg(rgba(home_palette(p).bg));
         }
         let home_overflow = page == Page::Home && m.stacked;
-        if page == Page::Settings {
-            m.columns = if m.content >= 900.0 { 2 } else { 1 };
-        }
+        let palette = home_palette(p);
 
         let home = div()
             .w(px(root_w))
@@ -1851,15 +1557,11 @@ impl Render for WinBattery {
                     _ => {}
                 }
             }))
-            .bg(rgba(if page == Page::Home {
-                home_palette(p).bg
-            } else {
-                p.bg
-            }))
+            .bg(rgba(palette.bg))
             .line_height(gpui::relative(1.2))
             .text_color(rgba(p.text))
-            .font_family("Stack Sans Headline")
-            .child(self.sidebar(&m, home_palette(p), cx))
+            .font_family(tokens::FONT_TEXT)
+            .child(self.sidebar(&m, palette, cx))
             .child(
                 div()
                     .flex_1()
@@ -1867,7 +1569,7 @@ impl Render for WinBattery {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .child(self.titlebar(home_palette(p), &m))
+                    .child(self.titlebar(palette, &m))
                     .child(
                         div()
                             .flex_1()
@@ -1904,30 +1606,20 @@ impl Render for WinBattery {
                                             .mx(px(m.gutter))
                                             .child(match page {
                                                 Page::Home => self
-                                                    .home(&m, home_palette(p), window, cx)
+                                                    .home(&m, palette, window, cx)
                                                     .into_any_element(),
-                                                Page::Settings => {
-                                                    self.settings(&m, p, cx).into_any_element()
-                                                }
+                                                Page::Settings => self
+                                                    .settings(&m, palette, window, cx)
+                                                    .into_any_element(),
                                             }),
                                     ),
                             )
                             .when(page == Page::Settings || home_overflow, |this| {
-                                this.children(scroll_thumb(&self.scroll, p))
+                                this.children(scroll_thumb(&self.scroll, palette))
                             }),
                     ),
             )
-            .child(self.notification_overlay(
-                root_w,
-                root_h,
-                if page == Page::Home {
-                    home_palette(p)
-                } else {
-                    p
-                },
-                window,
-                cx,
-            ));
+            .child(self.notification_overlay(root_w, root_h, palette, window, cx));
         startup_loading::handoff(self, home, root_w, root_h, p, window, cx)
     }
 }
@@ -1940,13 +1632,6 @@ fn next_tab() -> isize {
     TAB_STOP.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Enter and Space both press a focused control, as on every Windows surface.
-fn activation_key(key: &str) -> bool {
-    key == "enter" || key == "space"
-}
-
-/// One handler for the mouse and the keyboard. A control that only answers a
-/// click is not reachable without one.
 /// What a control does when it is pressed, by pointer or by key.
 type Action = Rc<dyn Fn(&mut WinBattery, &mut Context<WinBattery>)>;
 
@@ -1971,24 +1656,23 @@ fn focus_ring(button: Stateful<Div>, p: Palette) -> Stateful<Div> {
 }
 
 fn activate(button: Stateful<Div>, cx: &mut Context<WinBattery>, action: Action) -> Stateful<Div> {
-    let on_click = action.clone();
-    button
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .on_key_down(
-            cx.listener(move |this, event: &gpui::KeyDownEvent, _window, cx| {
-                if activation_key(&event.keystroke.key) {
-                    action(this, cx);
-                }
-            }),
-        )
+    activate_in_window(button, cx, move |app, _, cx| action(app, cx))
+}
+
+fn activate_in_window(
+    button: Stateful<Div>,
+    cx: &mut Context<WinBattery>,
+    action: impl Fn(&mut WinBattery, &mut Window, &mut Context<WinBattery>) + 'static,
+) -> Stateful<Div> {
+    // GPUI also dispatches clicks for Enter and Space on focused controls.
+    button.on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
 }
 
 /// The window classes the page answers to, measured from the window in logical
 /// pixels so the same build reads correctly at every DPI.
 ///
-/// Two Figma frames are the anchors: 1920x1024 expanded and 980x560 with the
-/// 66px icon rail. The composition keeps its four cards at both ends; nothing
-/// stacks, and the page never needs vertical scrolling to show them.
+/// The two anchors are 1920×1024 expanded and 980×560 with the icon rail.
+/// Below the compact width, content stacks inside the scroll pane.
 struct Metrics {
     stacked: bool,
     height: f32,
@@ -1996,7 +1680,6 @@ struct Metrics {
     rail: bool,
     gutter: f32,
     content: f32,
-    columns: usize,
     gap: f32,
     health_width: f32,
     card_height: f32,
@@ -2039,7 +1722,6 @@ impl Metrics {
         let sidebar = if rail { 86.0 } else { expanded_sidebar };
         let gutter = 10.0;
         let content = (width - sidebar - gutter * 2.0).max(1.0);
-        let columns = if content >= 900.0 { 2 } else { 1 };
         let span = ((content - 874.0) / (1580.0 - 874.0)).clamp(0.0, 1.0);
         let gap = 6.0 + 6.0 * span;
         let health_width = 177.35 + (380.0 - 177.35) * span;
@@ -2074,7 +1756,6 @@ impl Metrics {
             rail,
             gutter,
             content,
-            columns,
             gap,
             health_width,
             card_height,
@@ -2208,7 +1889,7 @@ fn measured_height(
 ) -> f32 {
     let mut element = div()
         .w(px(width))
-        .font_family("Stack Sans Headline")
+        .font_family(tokens::FONT_TEXT)
         .line_height(gpui::relative(1.2))
         .child(element)
         .into_any_element();
@@ -2226,33 +1907,6 @@ fn measured_height(
     )
 }
 
-/// Lays cards out in rows of `columns`, each card sharing the row evenly. A lone
-/// card keeps the full measure instead of leaving a hole at the end.
-fn flow(children: Vec<Div>, columns: usize, gap: f32) -> Div {
-    if columns < 2 {
-        return div()
-            .flex()
-            .flex_col()
-            .gap(px(gap))
-            .w_full()
-            .children(children);
-    }
-    let mut rows: Vec<Div> = Vec::new();
-    let mut children = children.into_iter();
-    while let Some(first) = children.next() {
-        let second = children.next();
-        // Each cell is itself a flex container, so the card stretches to the
-        // row height: two cards in a row read as one band, not as two sizes.
-        let mut row = div().flex().w_full().gap(px(gap));
-        row = row.child(div().flex().flex_1().min_w_0().child(first));
-        if let Some(second) = second {
-            row = row.child(div().flex().flex_1().min_w_0().child(second));
-        }
-        rows.push(row);
-    }
-    div().flex().flex_col().gap(px(gap)).w_full().children(rows)
-}
-
 fn format_uptime(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds >= 3600 {
@@ -2264,7 +1918,7 @@ fn format_uptime(duration: Duration) -> String {
 
 fn mono_text(value: impl Into<SharedString>, size: u32, color: u32) -> Div {
     txt(value, size, color)
-        .font_family("IBM Plex Mono")
+        .font_family(tokens::FONT_NUMBER)
         .whitespace_nowrap()
         .line_height(px(size as f32 * 1.2))
 }
@@ -2990,7 +2644,7 @@ fn home_preset(
         .rounded_full()
         .border_1()
         .border_color(rgba(if selected { accent } else { p.border }))
-        .font_family("IBM Plex Mono")
+        .font_family(tokens::FONT_NUMBER)
         .text_size(px(size as f32))
         .line_height(px(size as f32 * 1.2))
         .child(format!("{value}%"));
@@ -3664,174 +3318,8 @@ fn battery_graph_card(
     )
 }
 
-fn windows_word(code: Option<u16>, ac_online: bool) -> &'static str {
-    match code {
-        Some(1) => "on battery",
-        Some(2) => "AC connected, not charging",
-        Some(3) => "fully charged",
-        Some(4) => "low battery",
-        Some(5) => "critical battery",
-        Some(6..=9) => "charging",
-        Some(11) => "partially charged",
-        _ => {
-            if ac_online {
-                "AC connected"
-            } else {
-                "no reading"
-            }
-        }
-    }
-}
-
-fn trend_line(report: &ChargingReport) -> String {
-    match report.trend_percent_per_hour {
-        Some(value) if report.window_ms > 0 => {
-            format!("{value:+.1}%/h over {}s", report.window_ms / 1000)
-        }
-        _ => "measuring".to_string(),
-    }
-}
-
-/// The one line that explains a contradiction: which signal still says charge.
-fn contradiction_line(report: &ChargingReport) -> String {
-    let detail = report
-        .evidence
-        .iter()
-        .find_map(|signal| match signal {
-            Signal::CapacityRising { percent_per_hour } => {
-                Some(format!("capacity rising {percent_per_hour:+.1}%/h"))
-            }
-            Signal::FirmwareCharging => Some("firmware still reports charging".to_string()),
-            Signal::WindowsCharging { .. } => Some("Windows still reports charging".to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| "still charging".to_string());
-    format!("Held, but {detail}")
-}
-
-/// The rate card: what the pack is actually doing over the last quarter hour.
-/// The line is drawn from measurements only; a minute the service was not
-/// running stays blank instead of being bridged.
-fn bios_card(status: &StatusSnapshot, busy: bool, p: Palette, cx: &mut Context<WinBattery>) -> Div {
-    let feature = status.bios_features.first();
-    let blocked = bios_controls::write_block(status);
-
-    card(p).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        txt("Firmware charge features", 14, p.text).font_weight(FontWeight::MEDIUM),
-                    )
-                    .child(match feature {
-                        Some(feature) if !feature.enabled_known => chip("Unreadable", p.muted),
-                        Some(feature) if feature.enabled => chip("Enabled", p.muted),
-                        Some(_) => chip("Disabled", p.muted),
-                        None if blocked.is_some() => chip("Observation only", p.warning),
-                        None => chip("None detected", p.muted),
-                    }),
-            )
-            .child(match feature {
-                Some(feature) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(txt(feature.name.clone(), 13, p.text))
-                            .when_some(feature.status.clone(), |this, status| {
-                                this.child(chip(status, p.warning))
-                            }),
-                    )
-                    .child(txt(
-                        "HP's own battery care, reported for context. WinBattery does not rely on it to hold your limit.",
-                        11,
-                        p.muted,
-                    )),
-                None => txt(
-                    "No OEM charge feature detected. This does not establish firmware write support.",
-                    11,
-                    p.muted,
-                ),
-            })
-            .child(txt("Charge control", 11, p.muted))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    // Two states, because there are two behaviors: the service
-                    // either writes the limit or it does not. A stored
-                    // "automatic" file still reads as enforcement, which is what
-                    // it now means.
-                    .child(policy_button(
-                        "Enforce limit",
-                        BiosPolicy::Always,
-                        if status.policy == BiosPolicy::MonitorOnly {
-                            BiosPolicy::MonitorOnly
-                        } else {
-                            BiosPolicy::Always
-                        },
-                        p,
-                        cx,
-                        busy || status.provider.is_none()
-                            || status.provider_error.is_some()
-                            || matches!(status.conflict, ConflictState::Degraded { .. }),
-                    ))
-                    .child(policy_button(
-                        "Monitor only",
-                        BiosPolicy::MonitorOnly,
-                        status.policy,
-                        p,
-                        cx,
-                        busy,
-                    )),
-            )
-            .when_some(blocked.clone(), |this, reason| this.child(txt(reason, 11, p.warning)))
-            .when(bios_controls::retry_available(status), |this| {
-                this.child(txt(
-                    "Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.",
-                    11,
-                    p.warning,
-                ))
-                .child(secondary_button("Retry pending writes", p, cx, busy, |this, cx| {
-                    this.retry_firmware(cx)
-                }))
-            })
-            // What the selected mode actually does, in one line: the labels
-            // alone cannot carry the difference.
-            .child(txt(
-                match status.policy {
-                    BiosPolicy::MonitorOnly => {
-                        "WinBattery reports only; nothing is written to the firmware."
-                    }
-                    BiosPolicy::Automatic | BiosPolicy::Always => {
-                        "Enforcement is requested; only service read-back confirms whether it is applied."
-                    }
-                },
-                11,
-                p.muted,
-            )),
-    )
-}
-
 fn mutation_feedback(outcome: &MutationOutcome) -> (&'static str, notifications::Severity, String) {
-    use winbattery_core::ipc::MutationStep;
-    let name = |step| match step {
-        MutationStep::NotAttempted => "Not attempted",
-        MutationStep::Succeeded => "Succeeded",
-        MutationStep::Failed => "Failed",
-        MutationStep::Unknown => "Unknown",
-    };
+    let name = bios_controls::step_name;
     let failed = bios_controls::mutation_error(outcome).is_some();
     (
         if failed {
@@ -3869,7 +3357,8 @@ fn mutation_confirmed(outcome: &MutationOutcome, request: &Request) -> bool {
         } => outcome.persistence == MutationStep::Succeeded,
         Request::SetBiosSetting { .. } => outcome.read_back == MutationStep::Succeeded,
         Request::RestoreAuto => {
-            outcome.firmware == MutationStep::Succeeded
+            outcome.persistence == MutationStep::Succeeded
+                && outcome.firmware == MutationStep::Succeeded
                 && outcome.read_back == MutationStep::Succeeded
         }
         Request::ApplyOnce
@@ -3904,28 +3393,6 @@ fn txt(value: impl Into<SharedString>, size: u32, color: u32) -> Div {
         .text_size(px(size as f32))
         .text_color(rgba(color))
         .child(value.into())
-}
-
-fn chip(label: impl Into<SharedString>, color: u32) -> Div {
-    div()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(rgba((color & 0xFFFF_FF00) | 0x1F))
-        .text_size(px(10.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgba(color))
-        .child(label.into())
-}
-
-fn status_row(label: impl Into<SharedString>, value: String, p: Palette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .py(px(3.0))
-        .child(txt(label, 11, p.muted))
-        .child(txt(value, 11, p.text))
 }
 
 fn primary_button(
@@ -3970,146 +3437,22 @@ fn primary_button(
     )
 }
 
-fn secondary_button(
-    label: &'static str,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-    disabled: bool,
-    action: impl Fn(&mut WinBattery, &mut Context<WinBattery>) + 'static,
-) -> Stateful<Div> {
-    let button = div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "secondary-{label}"
-        ))))
-        .px(px(14.0))
-        .py(px(7.0))
-        .rounded(px(6.0))
-        .tab_index(next_tab())
-        .bg(rgba(p.surface))
-        .border_1()
-        .border_color(rgba(p.border))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(label);
-
-    if disabled {
-        return button.text_color(rgba(p.muted)).opacity(0.6);
-    }
-
-    activate(
-        button
-            .text_color(rgba(p.text))
-            .cursor_pointer()
-            .map(|button| focus_ring(button, p))
-            .hover(move |style| style.bg(rgba(p.surface_hover))),
-        cx,
-        Rc::new(action),
-    )
-}
-
-fn policy_button(
-    label: &'static str,
-    value: BiosPolicy,
-    current: BiosPolicy,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-    disabled: bool,
-) -> Stateful<Div> {
-    let selected = value == current;
-
-    let button = div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "policy-{label}"
-        ))))
-        .tab_index(next_tab())
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        // The hairline is reserved in every state, so the focus ring costs no
-        // layout: it only recolours an edge that is already there.
-        .border_1()
-        .border_color(rgba(if selected { p.accent } else { p.border }))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(label);
-
-    if disabled {
-        return button
-            .bg(rgba(if selected { p.accent } else { p.surface }))
-            .text_color(rgba(if selected { p.accent_text } else { p.muted }))
-            .opacity(0.6);
-    }
-
-    activate(
-        button
-            .cursor_pointer()
-            .map(|button| focus_ring(button, p))
-            .when(selected, |this| {
-                this.bg(rgba(p.accent)).text_color(rgba(p.accent_text))
-            })
-            .when(!selected, |this| {
-                this.bg(rgba(p.surface))
-                    .text_color(rgba(p.text))
-                    .hover(move |style| style.bg(rgba(p.surface_hover)))
-            }),
-        cx,
-        Rc::new(move |this: &mut WinBattery, cx: &mut Context<WinBattery>| {
-            this.set_policy(value, cx);
-        }),
-    )
-}
-
-fn exit_button(
-    label: &'static str,
-    value: ExitBehavior,
-    current: ExitBehavior,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-) -> Stateful<Div> {
-    let selected = value == current;
-
-    activate(
-        div()
-            .id(ElementId::Name(SharedString::from(format!("exit-{label}"))))
-            .tab_index(next_tab())
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba(if selected { p.accent } else { p.border }))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .map(|button| focus_ring(button, p))
-            .when(selected, |this| {
-                this.bg(rgba(p.accent)).text_color(rgba(p.accent_text))
-            })
-            .when(!selected, |this| {
-                this.bg(rgba(p.surface))
-                    .text_color(rgba(p.text))
-                    .hover(move |style| style.bg(rgba(p.surface_hover)))
-            })
-            .child(label),
-        cx,
-        Rc::new(move |this: &mut WinBattery, cx: &mut Context<WinBattery>| {
-            this.set_exit_behavior(value, cx);
-        }),
-    )
-}
-
-fn policy_name(policy: BiosPolicy) -> &'static str {
-    match policy {
-        BiosPolicy::Automatic => "Automatic",
-        BiosPolicy::Always => "Always",
-        BiosPolicy::MonitorOnly => "Monitor only",
-    }
+fn body_text(value: impl Into<SharedString>, size: u32, color: u32) -> Div {
+    txt(value, size, color).font_family(crate::tokens::FONT_BODY)
 }
 
 fn effective_name(status: &StatusSnapshot) -> &'static str {
-    if !status.reading_is_current(winbattery_core::now_ms()) {
+    if matches!(status.conflict, ConflictState::Degraded { .. }) {
+        return "Degraded";
+    }
+    if !bios_controls::current_support(status, winbattery_core::now_ms()) {
         return "Unverified";
     }
+    if matches!(status.conflict, ConflictState::OverrideSuspected { .. }) {
+        return "Paused";
+    }
     match status.effective {
+        EffectiveMode::Enforce if bios_controls::write_block(status).is_some() => "Unverified",
         EffectiveMode::Enforce => "Enforcing",
         EffectiveMode::Monitor => "Monitoring",
     }
@@ -4655,6 +3998,8 @@ mod palette_tests {
         ));
         outcome.read_back = MutationStep::Succeeded;
         assert!(super::mutation_confirmed(&outcome, &Request::RestoreAuto));
+        outcome.persistence = MutationStep::NotAttempted;
+        assert!(!super::mutation_confirmed(&outcome, &Request::RestoreAuto));
     }
 
     #[test]
@@ -4769,6 +4114,27 @@ mod palette_tests {
             "conflict":{"state":"clear"},"bios_features":[],"last_error":null,"updated_at_ms":1000000,
             "charging":{"flow":"held","confidence":"high","evidence":[],"trend_percent_per_hour":0.0,"window_ms":180000,"contradicted":false,"trend_gap":false,"windows_code":2,"at_ms":1000000}
         })).unwrap()
+    }
+
+    #[test]
+    fn settings_does_not_report_enforcement_when_provider_is_blocked() {
+        let mut status = home_snapshot();
+        status.updated_at_ms = winbattery_core::now_ms();
+        status.state.as_mut().unwrap().read_at_ms = status.updated_at_ms;
+        status.charge_support = winbattery_core::provider::ChargeSupport {
+            state: winbattery_core::provider::SupportState::Supported,
+            reported_at_ms: status.updated_at_ms,
+        };
+        assert_eq!(super::effective_name(&status), "Enforcing");
+        status.conflict = super::ConflictState::OverrideSuspected {
+            since_ms: status.updated_at_ms,
+            percent: 82,
+        };
+        assert_eq!(super::effective_name(&status), "Paused");
+        assert!(super::bios_controls::restore_block(Some(&status)).is_some());
+        status.conflict = super::ConflictState::Clear;
+        status.provider_error = Some("unconfirmed write".into());
+        assert_ne!(super::effective_name(&status), "Enforcing");
     }
 
     #[test]
@@ -5029,11 +4395,10 @@ mod palette_tests {
                 reference.sidebar,
                 reference.content,
                 reference.health_width,
-                reference.columns,
                 reference.gap,
                 reference.card_height,
             ),
-            (320.0, 1580.0, 380.0, 2, 12.0, 394.4)
+            (320.0, 1580.0, 380.0, 12.0, 394.4)
         );
         assert!((reference.rate_chart - 316.2).abs() < 0.001);
         assert!((reference.graph_chart - 291.4).abs() < 0.001);
@@ -5055,11 +4420,10 @@ mod palette_tests {
             (
                 compact.sidebar,
                 compact.content,
-                compact.columns,
                 compact.health_width,
                 compact.gap,
             ),
-            (86.0, 874.0, 1, 177.35, 6.0)
+            (86.0, 874.0, 177.35, 6.0)
         );
         assert!((compact.card_height - 241.84).abs() < 0.05);
         assert!(compact.rail);

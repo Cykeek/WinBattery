@@ -1,13 +1,10 @@
-use std::rc::Rc;
-
-use gpui::prelude::*;
-use gpui::{Context, Div, ElementId, FontWeight, SharedString, Stateful, div, px, rgba};
+use gpui::Context;
 use winbattery_core::bios::BiosControl;
 use winbattery_core::conflict::ConflictState;
 use winbattery_core::ipc::{MutationOutcome, MutationStep, Request, StatusSnapshot};
 use winbattery_core::policy::{BiosPolicy, EffectiveMode};
 
-use crate::{Palette, Startup, WinBattery, activate, card, next_tab, txt};
+use crate::{Startup, WinBattery};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingEdit {
@@ -66,7 +63,7 @@ pub(crate) fn rejected_outcome(
     outcome
 }
 
-fn step_name(step: MutationStep) -> &'static str {
+pub(super) fn step_name(step: MutationStep) -> &'static str {
     match step {
         MutationStep::NotAttempted => "Not attempted",
         MutationStep::Succeeded => "Succeeded",
@@ -75,46 +72,17 @@ fn step_name(step: MutationStep) -> &'static str {
     }
 }
 
-pub(crate) fn outcome_card(outcome: &MutationOutcome, p: Palette) -> Div {
-    card(p).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(txt("Last change", 14, p.text).font_weight(FontWeight::MEDIUM))
-            .when_some(outcome.code, |this, code| {
-                this.child(txt(format!("Error code {code}"), 12, p.danger))
-            })
-            .child(txt(
-                outcome.message.clone(),
-                12,
-                if mutation_error(outcome).is_some() {
-                    p.danger
-                } else {
-                    p.text
-                },
-            ))
-            .children(
-                [
-                    ("Persistence", outcome.persistence),
-                    ("Firmware", outcome.firmware),
-                    ("Read-back", outcome.read_back),
-                ]
-                .into_iter()
-                .map(|(name, step)| txt(format!("{name}: {}", step_name(step)), 11, p.text)),
-            ),
-    )
-}
-
 pub(crate) fn write_block(status: &StatusSnapshot) -> Option<String> {
     if status.provider.is_none() {
         Some("Unsupported provider: observation only; firmware writes unavailable.".into())
     } else if let Some(error) = &status.provider_error {
         Some(format!("Provider is not writable: {error}"))
     } else if status.policy == BiosPolicy::MonitorOnly {
-        Some("Monitor only: firmware writes are disabled.".into())
+        Some("Monitor only: firmware writes are disabled. To retry a failed restore, enable Battery Limit in Charging, then choose Restore in Diagnostics.".into())
     } else if matches!(status.conflict, ConflictState::Degraded { .. }) {
         Some("Degraded: firmware writes are disabled until the service recovers.".into())
+    } else if matches!(status.conflict, ConflictState::OverrideSuspected { .. }) {
+        Some("Enforcement paused while the service checks for a firmware override.".into())
     } else if status.effective == EffectiveMode::Monitor {
         Some("Observation only: the service is not enforcing charge control.".into())
     } else {
@@ -122,27 +90,55 @@ pub(crate) fn write_block(status: &StatusSnapshot) -> Option<String> {
     }
 }
 
+pub(super) fn current_support(status: &StatusSnapshot, now: u64) -> bool {
+    let support = status.charge_support;
+    status.provider.is_some()
+        && support.state == winbattery_core::provider::SupportState::Supported
+        && support.reported_at_ms > 0
+        && support.reported_at_ms <= now
+        && now - support.reported_at_ms <= winbattery_core::charging::GAP_MS
+        && status.reading_is_current(now)
+}
+
 pub(crate) fn restore_block(status: Option<&StatusSnapshot>) -> Option<String> {
     match status {
-        Some(status) => write_block(status),
+        Some(status) => write_block(status).or_else(|| {
+            (!current_support(status, winbattery_core::now_ms()))
+                .then(|| "Refresh to confirm current provider support and battery state.".into())
+        }),
         None => Some("Service status unavailable; restore is disabled.".into()),
     }
 }
 
-pub(crate) fn pending_write_reason(status: &StatusSnapshot) -> Option<String> {
-    status
-        .provider_error
-        .as_ref()
-        .filter(|_| status.provider.is_some())
-        .map(|error| format!("Firmware outcome uncertain: {error}"))
-}
-
 pub(crate) fn retry_available(status: &StatusSnapshot) -> bool {
-    pending_write_reason(status).is_some()
+    status.provider_error.is_some() && current_support(status, winbattery_core::now_ms())
 }
 
-fn control_block(status: &StatusSnapshot, control: &BiosControl, busy: bool) -> Option<String> {
-    write_block(status)
+pub(super) fn retry_guidance(status: &StatusSnapshot) -> &'static str {
+    if status.policy == BiosPolicy::MonitorOnly {
+        "Retry checks firmware only. To retry a failed restore, enable Battery Limit in Charging, then choose Restore in Diagnostics."
+    } else {
+        "Retry checks firmware and can resume enforcement. It does not repeat BIOS edits."
+    }
+}
+
+pub(super) fn conflict_actionable(status: &StatusSnapshot) -> bool {
+    matches!(status.conflict, ConflictState::Degraded { .. })
+        && current_support(status, winbattery_core::now_ms())
+}
+
+pub(super) fn inventory_confirmed(status: &StatusSnapshot) -> bool {
+    status.provider_error.is_none()
+        && status.inventory_error.is_none()
+        && current_support(status, winbattery_core::now_ms())
+}
+
+pub(super) fn control_block(
+    status: &StatusSnapshot,
+    control: &BiosControl,
+    busy: bool,
+) -> Option<String> {
+    restore_block(Some(status))
         .or_else(|| {
             status
                 .inventory_error
@@ -167,7 +163,7 @@ fn control_block(status: &StatusSnapshot, control: &BiosControl, busy: bool) -> 
 }
 
 impl WinBattery {
-    fn request_bios_edit(&mut self, id: &str, value: &str, cx: &mut Context<Self>) {
+    pub(super) fn request_bios_edit(&mut self, id: &str, value: &str, cx: &mut Context<Self>) {
         let Some(status) = self
             .status
             .as_ref()
@@ -234,123 +230,6 @@ impl WinBattery {
     }
 }
 
-pub(crate) fn controls_card(
-    app: &WinBattery,
-    status: &StatusSnapshot,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-) -> Div {
-    let mut body = div().flex().flex_col().gap_3()
-        .child(txt("BIOS settings", 14, p.text).font_weight(FontWeight::MEDIUM))
-        .child(txt("Choices and recommendations come from the service. Changes require confirmation and firmware read-back.", 11, p.muted))
-        .when_some(write_block(status), |this, reason| this.child(txt(reason, 11, p.warning)))
-        .when(status.bios_controls.is_empty(), |this| this.child(txt("No BIOS settings available for editing.", 11, p.muted)));
-    for control in &status.bios_controls {
-        let blocked = control_block(status, control, app.busy);
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .min_w_0()
-            .child(txt(control.name.clone(), 13, p.text).font_weight(FontWeight::MEDIUM))
-            .child(txt(
-                format!(
-                    "Current: {}",
-                    if control.current.is_empty() {
-                        "Unknown"
-                    } else {
-                        &control.current
-                    }
-                ),
-                12,
-                p.text,
-            ))
-            .child(match &control.recommendation {
-                None => txt("No verified recommendation", 11, p.muted),
-                Some(recommendation) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(txt(
-                        format!("Verified recommendation: {}", recommendation.value),
-                        12,
-                        p.text,
-                    ))
-                    .child(txt(
-                        format!("Applies to: {}", recommendation.applicability),
-                        11,
-                        p.muted,
-                    ))
-                    .child(txt(
-                        format!("Reason: {}", recommendation.rationale),
-                        11,
-                        p.muted,
-                    ))
-                    .child(txt(
-                        format!("Evidence: {}", recommendation.evidence),
-                        11,
-                        p.muted,
-                    )),
-            })
-            .when_some(blocked.clone(), |this, reason| {
-                this.child(txt(reason, 11, p.warning))
-            });
-        let choices = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(control.possible.iter().map(|value| {
-                let id = control.id.clone();
-                let choice = value.clone();
-                control_button(
-                    format!("bios-{}-{value}", control.id),
-                    value.clone(),
-                    blocked.is_some() || value == &control.current,
-                    p,
-                    cx,
-                    move |this, cx| this.request_bios_edit(&id, &choice, cx),
-                )
-            }));
-        row = row.child(choices);
-        body = body.child(row);
-    }
-    card(p).child(body)
-}
-
-fn control_button(
-    id: String,
-    label: String,
-    disabled: bool,
-    p: Palette,
-    cx: &mut Context<WinBattery>,
-    action: impl Fn(&mut WinBattery, &mut Context<WinBattery>) + 'static,
-) -> Stateful<Div> {
-    let button = div()
-        .id(ElementId::Name(SharedString::from(id)))
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgba(p.border))
-        .bg(rgba(p.surface))
-        .text_size(px(12.0))
-        .text_color(rgba(p.text))
-        .child(label);
-    if disabled {
-        return button.text_color(rgba(p.muted));
-    }
-    activate(
-        button
-            .tab_index(next_tab())
-            .cursor_pointer()
-            .map(|button| crate::focus_ring(button, p))
-            .hover(move |style| style.bg(rgba(p.surface_hover)))
-            .active(move |style| style.bg(rgba(p.surface_hover))),
-        cx,
-        Rc::new(action),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,13 +290,49 @@ mod tests {
     }
 
     fn status() -> StatusSnapshot {
+        let now = winbattery_core::now_ms();
         serde_json::from_value(serde_json::json!({
             "protocol_version": winbattery_core::ipc::PROTOCOL_VERSION, "service_version": "test", "provider": "fixture",
-            "state": null, "band_stop": 80, "band_resume": 75, "policy": "always",
+            "charge_support":{"state":"supported","reported_at_ms":now},
+            "state":{"mode":"auto","percent":80,"percent_known":true,"ac_online":true,"charging":false,"discharging":false,"charge_rate_mw":0,"remaining_mwh":48000,"full_charge_mwh":60000,"windows_code":2,"bios":null,"read_at_ms":now},
+            "band_stop": 80, "band_resume": 75, "policy": "always",
             "effective": "enforce", "conflict": {"state": "clear"}, "bios_features": [],
-            "last_error": null, "updated_at_ms": 0
+            "last_error": null, "updated_at_ms": now
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn stale_sample_cannot_authorize_a_settings_write() {
+        let mut snapshot = status();
+        assert!(current_support(&snapshot, snapshot.updated_at_ms));
+        assert!(!current_support(&snapshot, snapshot.updated_at_ms + 15_001));
+        snapshot.updated_at_ms = 1;
+        assert!(restore_block(Some(&snapshot)).is_some());
+        snapshot.provider_error = Some("uncertain write".into());
+        assert!(!retry_available(&snapshot));
+    }
+
+    #[test]
+    fn cached_inventory_is_not_a_read_back_and_only_explicit_recovery_is_available() {
+        let mut s = status();
+        assert!(inventory_confirmed(&s));
+        s.inventory_error = Some("inventory read failed".into());
+        assert!(!inventory_confirmed(&s));
+        s.inventory_error = None;
+        s.provider_error = Some("unconfirmed write".into());
+        assert!(!inventory_confirmed(&s));
+        assert!(retry_available(&s));
+        assert!(!conflict_actionable(&s));
+        s.conflict = ConflictState::Degraded {
+            since_ms: s.updated_at_ms,
+            reason: winbattery_core::conflict::DegradedReason::BiosOverride,
+        };
+        assert!(conflict_actionable(&s));
+        assert!(restore_block(Some(&s)).is_some());
+        s.charge_support.reported_at_ms = 0;
+        assert!(!conflict_actionable(&s));
+        assert!(!retry_available(&s));
     }
 
     #[test]

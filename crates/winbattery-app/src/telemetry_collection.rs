@@ -1,95 +1,13 @@
-use gpui::{Context, Div, FontWeight, KeyDownEvent, div, prelude::*, px};
+use gpui::Context;
 use winbattery_core::error_codes::{DiagnosticCode as Code, DiagnosticError};
 use winbattery_core::ipc::{Request, Response, TelemetryCollection};
 
-use crate::{
-    Palette, WinBattery, bootstrap::Startup, card, client, focus_ring, next_tab, notifications,
-    rgba, status_row, txt,
-};
+use crate::{WinBattery, bootstrap::Startup, client, notifications};
 
 fn actionable(state: Option<&TelemetryCollection>, now: u64) -> bool {
     state.is_some_and(|state| {
         state.current(now) && matches!(state.runtime.as_deref(), Some("Running" | "Stopped"))
     })
-}
-
-pub(super) fn settings_card(app: &WinBattery, p: Palette, cx: &mut Context<WinBattery>) -> Div {
-    let now = winbattery_core::now_ms();
-    let state = app
-        .status
-        .as_ref()
-        .and_then(|status| status.telemetry_collection.as_ref());
-    let known = state.is_some_and(|state| state.current(now));
-    let on = state.is_some_and(|state| state.matches(true, now));
-    let disabled = app.busy
-        || app.startup != Startup::Ready
-        || !actionable(state, now)
-        || !app
-            .status
-            .as_ref()
-            .is_some_and(|status| client::require_protocol(status.protocol_version).is_ok());
-    let control = div()
-        .id("telemetry-collection-toggle")
-        .flex()
-        .items_center()
-        .gap_2()
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgba(p.border))
-        .child(
-            div()
-                .w(px(44.0))
-                .h(px(24.0))
-                .px(px(2.0))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .bg(rgba(if on { p.accent } else { p.border }))
-                .when(on, |this| this.justify_end())
-                .child(div().size(px(20.0)).rounded_full().bg(rgba(if on {
-                    p.accent_text
-                } else {
-                    p.text
-                }))),
-        )
-        .child(txt(
-            if !known {
-                "Unavailable"
-            } else if on {
-                "On"
-            } else if state.is_some_and(|state| state.matches(false, now)) {
-                "Off"
-            } else {
-                "Not fully enabled"
-            },
-            12,
-            p.text,
-        ))
-        .when(disabled, |this| this.opacity(0.5))
-        .when(!disabled, |this| {
-            this.tab_index(next_tab())
-                .cursor_pointer()
-                .map(|button| focus_ring(button, p))
-                .hover(move |style| style.bg(rgba(p.surface_hover)))
-                .active(|style| style.opacity(0.75))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_telemetry(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if crate::activation_key(&event.keystroke.key) {
-                        this.toggle_telemetry(cx);
-                    }
-                }))
-        });
-    card(p).child(div().flex().flex_col().gap_2()
-        .child(txt("Windows telemetry collection (DiagTrack)", 14, p.text).font_weight(FontWeight::MEDIUM))
-        .child(txt("Changes Windows diagnostic collection system-wide. On: Automatic + Running. Off: Disabled + Stopped. Does not guarantee per-app energy records.", 11, p.muted))
-        .child(status_row("Status", state.filter(|_| known).and_then(|state| state.runtime.clone()).unwrap_or_else(|| "Unavailable".into()), p))
-        .child(status_row("Startup type", state.filter(|_| known).and_then(|state| state.startup.clone()).unwrap_or_else(|| "Unknown".into()), p))
-        .child(control)
-        .when(app.busy, |this| this.child(txt("Waiting for confirmed Windows state…", 11, p.muted)))
-        .when(state.is_none(), |this| this.child(txt("Connect to a service build that supports telemetry control, then refresh.", 11, p.muted)))
-        )
 }
 
 fn confirmed(
@@ -120,16 +38,26 @@ fn confirmed(
 }
 
 impl WinBattery {
-    fn toggle_telemetry(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn can_set_telemetry(&self, now: u64) -> bool {
+        !self.busy
+            && self.startup == Startup::Ready
+            && self.status.as_ref().is_some_and(|status| {
+                client::require_protocol(status.protocol_version).is_ok()
+                    && actionable(status.telemetry_collection.as_ref(), now)
+            })
+    }
+
+    pub(super) fn set_telemetry(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let now = winbattery_core::now_ms();
-        let state = self
-            .status
-            .as_ref()
-            .and_then(|status| status.telemetry_collection.as_ref());
-        if self.busy || self.startup != Startup::Ready || !actionable(state, now) {
+        if !self.can_set_telemetry(now)
+            || self
+                .status
+                .as_ref()
+                .and_then(|status| status.telemetry_collection.as_ref())
+                .is_some_and(|state| state.matches(enabled, now))
+        {
             return;
         }
-        let enabled = !state.unwrap().matches(true, now);
         self.send(Request::SetTelemetryCollection { enabled }, cx);
     }
 

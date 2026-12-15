@@ -361,6 +361,22 @@ impl<P: ChargeControl> Worker<P> {
         }
     }
 
+    fn refresh_inventory(&mut self, now: u64) {
+        match self.provider.read_inventory() {
+            Ok(inventory) => {
+                self.engine.set_features(charge_features(&inventory));
+                self.inventory = Some(inventory);
+                self.inventory_error = None;
+            }
+            Err(error) => {
+                self.inventory_error = Some(error.to_string());
+                self.inventory = None;
+                self.engine.set_features(Vec::new());
+            }
+        }
+        self.inventory_at_ms = now;
+    }
+
     fn tick_control(&mut self, apply: bool) -> Result<()> {
         let now = now_ms();
         let state = match self.read_state() {
@@ -380,21 +396,7 @@ impl<P: ChargeControl> Worker<P> {
         self.last_error_code = None;
 
         if now.saturating_sub(self.inventory_at_ms) > 5 * 60 * 1000 {
-            match self.provider.read_inventory() {
-                Ok(inventory) => {
-                    let features = charge_features(&inventory);
-                    self.engine.set_features(features);
-                    self.inventory = Some(inventory);
-                    self.inventory_at_ms = now;
-                    self.inventory_error = None;
-                }
-                Err(error) => {
-                    self.inventory_error = Some(error.to_string());
-                    self.inventory = None;
-                    self.engine.set_features(Vec::new());
-                    self.inventory_at_ms = now;
-                }
-            }
+            self.refresh_inventory(now);
         }
 
         let decision = self.engine.evaluate(&state, now);
@@ -977,6 +979,17 @@ impl<P: ChargeControl> Worker<P> {
                 self.read_state()
                     .context(Code::FirmwareRead)
                     .context("checking firmware before explicit retry")?;
+                // Charge mode alone cannot confirm a BIOS edit. Never replay the edit.
+                if matches!(
+                    self.write_uncertain_code,
+                    Some(
+                        Code::BiosWriteUncertain
+                            | Code::BiosReadBackUnavailable
+                            | Code::BiosReadBackMismatch
+                    )
+                ) {
+                    self.refresh_inventory(now_ms());
+                }
                 self.engine.resolve(resolution, now_ms());
                 self.fail_open_attempted = false;
                 self.write_uncertain = None;

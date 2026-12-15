@@ -2,14 +2,14 @@
 # WinBattery · native interface
 
 ## 0. Design card
-Design card v16 · 2026-12-14
+Design card v17 · 2026-12-15
 Kind: Windows utility. One resizable GPUI window, custom caption and system tray.
 Purpose: tell a laptop owner what the battery is doing and whether the chosen limit is enforced.
 Action: choose a charge limit. Retry or exit only when startup fails.
 First: current startup operation, then charge and limit, then health, usage and history.
 Focus: the Battery percentage, fill and limit marker share one scale.
 Palette: dark Home tokens, Windows-aware light palette and Settings. Use status colors for meaning.
-Type: Stack Sans Headline for words, IBM Plex Mono for readings.
+Type: Stack Sans Headline for headings and labels, Nata Sans for body text, IBM Plex Mono for numerical values only.
 Refuse: speculative progress, invented measurements, extra panels and decorative labels.
 Sizes: adapt to actual client dimensions and chosen app scale. Stack below 980 app units wide; a wide short client shrinks the card rows.
 States: loading, delayed, failure, denied, unsupported, ready, stale, missing, busy, degraded.
@@ -32,12 +32,13 @@ This describes the current working tree. All Rust citations below are relative t
 | Unsupported · 2026-12-11 | Frozen 18 px heading, two-line reason, countdown and two actions. | `unsupported-fidelity.md`, `token-sync.md`. Later canvas changes do not silently replace the frozen target. |
 | Startup v3 · 2026-12-11 | Four completed checks, unchanged loading view, outlined Retry and red Exit on failure. | `startup-loading.md`, `startup-loading-code.md`. Runtime wording follows the classified backend state per 2026-12-12 correction (`startup-copy.md`). |
 | Motion · 2026-12-12 | One internal Home wake, stationary cards, real blur where available. | `wake-motion.md` supersedes card translation. Exact settled parity remains open. |
+| Settings · 2026-12-15 | Owner-edited Charging master across General, Charging, Service, Diagnostics and shared controls. Dark 1920 × 1024. | `settings-r3.md` · follow the supplied master. Reference heights: 236 / 208 / 236. Supplied palette retained by owner 2026-12-15; measured contrast accepted as exception. |
 
 Private source bindings: `.cykeek/verify/design-sources.md` and the named ledgers beside it. Match file key, nodes, capture or revision, exact scope, confirmation and date before dispatch and resume. Missing evidence or drift blocks affected visual work. Never reconstruct approval from this table.
 For new screens or revisions inspect the supplied canvas and existing system, show the proposed revision in Figma, resolve gaps and obtain explicit confirmation. No starter tokens, code prototype or screenshot approximation. Apply AGENTS.md §7 only within its stated scope.
 
 ## 3. Colour
-`tokens.rs:1–11` defines opaque dark colors. `main.rs:2352–2363` maps the dark Home palette. Keep the Windows palette separate (`main.rs:79–123`).
+`tokens.rs:1–11` defines opaque dark colors. `main.rs:2010–2021` maps the shared dark Home and Settings palette. Keep the Windows palette separate (`main.rs:81–126`).
 
 | Role | Dark Home | Light base |
 | --- | --- | --- |
@@ -45,21 +46,21 @@ For new screens or revisions inspect the supplied canvas and existing system, sh
 | Border / primary / muted | #2B2B2B / #FFFFFF / #929292 | #00000014 / #1B1B1B / #5D5D5D |
 | Accent | #0060CE | system, fallback #0067C0 |
 
-Base dark Settings uses #202020, #2B2B2B and #B8B8B8 with system accent. Do not replace every surface globally. Check actual contrast on hover and press as well as rest. Target ≥4.5:1 for normal text.
+Settings R3 uses the dark Home surfaces and accent. Master section headings (#737373) and secondary readings (#838383) fall below 4.5:1 on the card. Resolve contrast before acceptance; #929292 meets the target on both #212121 and #2B2B2B. Keep Windows light and high contrast independent. Check hover and press as well as rest.
 Limit marker #535353; danger token #DA0000. Unsupported reason #838383 and countdown #737373 are scoped reference choices. The recorded countdown contrast exception does not extend to other text.
-Health uses red at 0–20%, amber at 21–80% and blue above, with within-band shading. Pair color with the actual value. Cap the gauge at 37 segments, preserve the reading (`main.rs:2494–2512`).
+Health uses red at 0–20%, amber at 21–80% and blue above, with within-band shading. Pair color with the actual value. Cap the gauge at 37 segments, preserve the reading (`main.rs:2152–2170`).
 
 ## 4. Type
-`tokens.rs:21–43`, `assets.rs`, `main.rs:2124–2169,2989–2992`: embedded Stack Sans Headline and IBM Plex Mono; line height 1.2. Keep measured numerals aligned. Preserve Unicode executable names.
+`assets.rs::load_fonts` embeds Stack Sans Headline, Nata Sans Regular/Medium and IBM Plex Mono. Use `tokens::FONT_BODY` explicitly for subtitles, descriptions and word-valued readings. Use mono only for numbers with their units, including percentages, durations and versions. Line height 1.2. Preserve Unicode executable names.
 Home compact to full: display 30–38, label 11–13, metadata 10–12, chart labels 9–12, footer titles 14–16. Use `Metrics` interpolation and measured wrapping, never a marketing type ramp.
-Startup: medium title 18/22, body 13/16, mono elapsed 12/15. Unsupported: 18/22 heading, 13/16 reason with 2% tracking (`tokens.rs:46–58`). Preserve native shaping and optical centering.
+Startup: medium title 18/22, body 13/16, mono elapsed 12/15. Unsupported: 18/22 heading, 13/16 reason with 2% tracking (`tokens.rs:43–68`). Preserve native shaping and optical centering.
 
 ## 5. Space and grid
-`main.rs:2015–2057,2108–2122,2190–2195`: 10 unit gutters, 6–12 gap, 14–20 card padding, 8–17 body gap, 4–7 footer gap. Budget caption and measured footer before sizing plots. Align content optically rather than rounding every gap to a multiple of four.
-`tokens.rs:13–19,24–66`: shared 7/13/17/20/22/40 spacing. Startup column 400, track 4 high, row gap 12. Retry 80 × 44, Exit 69 × 44. Unsupported reason up to 500, buttons 122 and 126 wide, 44 high. Preserve the question and both actions when wrapping.
+`main.rs:1719–1751,1793–1807`: 10 unit gutters, 6–12 gap, 14–20 card padding, 8–17 body gap, 4–7 footer gap. Budget caption and measured footer before sizing plots. Align content optically rather than rounding every gap to a multiple of four.
+`tokens.rs:13–19,27–76`: shared 7/13/17/20/22/40 spacing. Startup column 400, track 4 high, row gap 12. Retry 80 × 44, Exit 69 × 44. Unsupported reason up to 500, buttons 122 and 126 wide, 44 high. Preserve the question and both actions when wrapping.
 
 ## 6. Elevation and surfaces
-Opaque client, DWM appearance and corner preference (`main.rs:4114–4145,4296–4310`). Keep tone and a 1 px border between panels; no dependence on wallpaper or a Mica effect. Home radius 12–18, shared action radius 8, fully rounded pills. Reserve overlay priority for decisions, errors and unsupported state.
+Opaque client, DWM appearance and corner preference (`main.rs:3461–3492,3643–3661`). Keep tone and a 1 px border between panels; no dependence on wallpaper or a Mica effect. Home radius 12–18, shared action radius 8, Settings action radius 6, fully rounded pills. Reserve overlay priority for decisions, errors and unsupported state.
 
 ## 7. Motion tokens
 `motion.rs:3–25,55–116` owns timing, easing and retargeting. Appearance (0.22,1,0.36,1), fade (0.4,0,0.2,1), reposition (0.25,1,0.5,1). Progress follows a slope-aware curve. No spring preset.
@@ -73,7 +74,7 @@ Use the bundled SVG shapes and strokes, including `battery-charging-02.svg` and 
 Reuse `assets.rs:9–27` for health segments and `appicons.rs:49` for measured application identities. Distinguish a missing icon from a missing reading. Tray icon generation stays in `tray_icon.rs`.
 
 ## 9. Density modes
-`Metrics::grid` reserves a 320 unit sidebar when at least 874 content units remain after gutters; otherwise use the 86 unit rail. Scale the entire card, including labels, marks and targets, with usable height and width. Settings changes to two columns at 900 content units (`main.rs:1795–1798`).
+`Metrics::grid` reserves a 320 unit sidebar when at least 874 content units remain after gutters; otherwise use the 86 unit rail. Scale the entire card, including labels, marks and targets, with usable height and width. Settings R3 keeps a single stack of cards. Stack the label above its controls when the row cannot fit. Keep every option reachable at 200%.
 
 ## 10. Responsive ladder
 `main.rs:1731–1798,2015–2035,4150,4296–4310`: use the real client and rendering scale. The initial and minimum window options specify 980 × 560. Below 980 app units wide, stack Home vertically; a wide but short client keeps the two-row grid and shrinks card heights to fit. Keep caption and sidebar fixed. Avoid sideways scrolling, clipped captions and unreachable decisions.
@@ -90,7 +91,9 @@ Keep keyboard focus visible without shifting layout. Pointer movement, click and
 - Startup occupies the client before Home. Progress counts completed checks in quarters. A response to Ping alone is insufficient. Distinguish setup denial, failed Ping and missing first status. Freeze the failed attempt; Retry starts a fresh one.
 - Home: Health and Battery above App Usage, Charging Speed and Routine. Use title-only footers. A stale reading cannot authorize a write. Unknown watts stay unavailable. Do not connect missing samples or plot isolated points.
 - App Usage: center the empty message in the body like Charging Speed. Show estimates as estimates. Routine uses the latest seven days at most; unsealed or empty days are gaps.
-- Settings: telemetry collection, scale, service and policy controls, diagnostics and closing preference. Keep unsupported or stale actions unavailable. Closing to tray is the default; Exit leaves the service independent.
+- Settings: General · Charging · Service · Diagnostics. At reference size, use 32 horizontal padding, 20 top, 24 bottom, 18 between sections, 44 header, 60 tab band and a shared 2 px rule. Cards: radius 12, padding 20 horizontal / 16 vertical. Section title 14 Medium, 12 below. Rows: 380 label column, 40 gap, flexible control column, 12 vertical padding and 1 px dividers between rows. Title 13 Medium, description 11 Regular with 4 gap. Align General controls to the start of the column, other values to its end.
+- General: Display, Window and WinBattery. Scale uses separate 36-high options with 8 gaps. Tray (default) or Exit affects the app only. Both preferences persist immediately. Charging: Firmware, BIOS settings and Charging sources. Keep service policy separate from actual BIOS inventory, read-back and recovery. Show service startup type only from companion evidence; DiagTrack startup belongs to Diagnostics.
+- Segmented controls: 48-high track, 1 border, 5 padding, 2 gap; 36-high rounded segments, 10 vertical / 18 horizontal padding. Fill only the confirmed choice. Telemetry requires fresh Windows read-back of Running + Automatic or Stopped + Disabled. Neither choice is selected on partial, unknown or stale readings. Preserve keyboard activation and visible focus.
 - `notifications.rs:4–7`, `notification_view.rs:15–58`: bottom-right stack, up to three visible and sixteen pending, 360–415 wide capped to the client. Typical confirmation 4 s, service error 10 s. Decisions require action. Recovery replaces stale service alerts.
 - `unsupported_device.rs:8–58`: only compatible, fresh, explicit unsupported evidence with no provider triggers this screen. Five seconds from display. Report Issue leaves the countdown running. No unsupported inference from silence.
 

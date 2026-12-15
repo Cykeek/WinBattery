@@ -92,8 +92,82 @@ pub fn load_fonts(cx: &mut gpui::App) -> Result<()> {
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/NataSans-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/NataSans-Medium.ttf")),
     ])?;
     Ok(())
+}
+
+pub(super) fn design_font(family: &'static str) -> gpui::Font {
+    let mut font = gpui::font(family);
+    font.features = gpui::FontFeatures(std::sync::Arc::new(vec![("kern".into(), 1)]));
+    font
+}
+
+// GPUI 0.2 has no letter spacing. Shape once, then space the glyphs of short
+// English controls. Leave arbitrary service text to native wrapping and shaping.
+pub(super) fn tracked_label(
+    text: &str,
+    family: &'static str,
+    size: u32,
+    height: f32,
+    window: &gpui::Window,
+) -> gpui::Div {
+    use gpui::{div, prelude::*, px};
+    let text = SharedString::from(text.to_owned());
+    let tracking = size as f32 * crate::tokens::LABEL_TRACKING;
+    let line = window.text_system().shape_line(
+        text.clone(),
+        px(size as f32),
+        &[gpui::TextRun {
+            len: text.len(),
+            font: design_font(family),
+            color: gpui::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let measured = line.width + px(text.chars().count().saturating_sub(1) as f32 * tracking);
+    div()
+        .w(measured)
+        .h(px(height))
+        .flex_shrink_0()
+        .relative()
+        .child(div().absolute().opacity(0.0).child(text))
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let x = bounds.origin.x + (bounds.size.width - measured) / 2.0;
+                    let baseline = bounds.origin.y
+                        + (bounds.size.height - line.ascent - line.descent) / 2.0
+                        + line.ascent
+                        + px(1.0);
+                    let color = window.text_style().color;
+                    for run in &line.runs {
+                        for glyph in &run.glyphs {
+                            let origin = gpui::point(
+                                x + glyph.position.x + px(glyph.index as f32 * tracking),
+                                baseline + glyph.position.y,
+                            );
+                            if let Err(error) = window.paint_glyph(
+                                origin,
+                                run.font_id,
+                                glyph.id,
+                                px(size as f32),
+                                color,
+                            ) {
+                                crate::log::error("app.label_text", error.to_string());
+                            }
+                        }
+                    }
+                },
+            )
+            .w_full()
+            .h_full(),
+        )
 }
 
 #[cfg(test)]

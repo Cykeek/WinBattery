@@ -40,9 +40,8 @@ impl NoticeAction {
             Self::SetLimit(_) => "Set limit",
             Self::Restore => "Restore",
             Self::ConfirmBios(_) => "Confirm change",
-            Self::RetryService | Self::RetryConflict => "Retry",
+            Self::RetryService | Self::RetryConflict | Self::RetryFirmware => "Retry",
             Self::Refresh => "Refresh status",
-            Self::RetryFirmware => "Retry pending writes",
             Self::UseBios => "Use BIOS",
             Self::Settings => "Review in Settings",
         }
@@ -62,6 +61,7 @@ impl NoticeAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Topic {
     Decision,
+    Preferences,
     Conflict,
     History,
     Firmware,
@@ -85,7 +85,7 @@ pub(crate) fn status_conditions(
     vec![
         (Topic::Conflict, conflict, action),
         (Topic::History, (status.record.incident_at_ms > 0).then(|| "History changed. The saved record was changed outside WinBattery. The old file was kept aside; only days after that change are shown.".into()), Some(NoticeAction::Settings)),
-        (Topic::Firmware, status.provider_error.clone().map(|error| format!("Firmware outcome uncertain: {error}. Retry checks firmware, then explicitly re-authorizes pending writes. No writes retry automatically.")), Some(NoticeAction::RetryFirmware)),
+        (Topic::Firmware, status.provider_error.as_ref().map(|error| format!("Firmware outcome uncertain: {error}. {}", crate::bios_controls::retry_guidance(status))), Some(NoticeAction::RetryFirmware)),
         (Topic::Inventory, status.inventory_error.clone().map(|error| format!("BIOS inventory unavailable: {error}")), Some(NoticeAction::Refresh)),
         (Topic::Battery, status.last_error.clone(), Some(NoticeAction::Refresh)),
         (Topic::Telemetry, status.telemetry_collection.as_ref().and_then(|state| state.error.clone()), Some(NoticeAction::Refresh)),
@@ -294,10 +294,10 @@ impl Center {
         self.pending.retain(|notice| notice.topic != Some(topic));
         if let Some(body) = body {
             let id = self.push(
-                if topic == Topic::Decision {
-                    "Confirm change"
-                } else {
-                    "Needs attention"
+                match topic {
+                    Topic::Decision => "Confirm change",
+                    Topic::Preferences => "App preferences",
+                    _ => "Needs attention",
                 }
                 .into(),
                 body.clone(),
@@ -368,23 +368,18 @@ impl Center {
 
     /// Removes an exact visible or pending ID; call `tick(now)` to fill a freed slot.
     pub(crate) fn dismiss(&mut self, id: u64) -> bool {
-        if let Some(index) = self.visible.iter().position(|notice| notice.id == id) {
-            if self.visible[index].topic == Some(Topic::Decision) {
-                self.conditions
-                    .retain(|(topic, _, _)| *topic != Topic::Decision);
-            }
-            self.visible.remove(index);
-            true
+        let removed = if let Some(index) = self.visible.iter().position(|notice| notice.id == id) {
+            self.visible.remove(index)
         } else if let Some(index) = self.pending.iter().position(|notice| notice.id == id) {
-            if self.pending[index].topic == Some(Topic::Decision) {
-                self.conditions
-                    .retain(|(topic, _, _)| *topic != Topic::Decision);
-            }
-            self.pending.remove(index);
-            true
+            self.pending.remove(index).unwrap()
         } else {
-            false
+            return false;
+        };
+        // User actions can recur immediately; polled conditions stay acknowledged.
+        if let Some(topic @ (Topic::Decision | Topic::Preferences)) = removed.topic {
+            self.conditions.retain(|(key, _, _)| *key != topic);
         }
+        true
     }
 
     /// Parent combines hover, keyboard focus and hidden-window state into one pause.
@@ -562,6 +557,28 @@ mod tests {
         );
         assert_eq!(center.items().len(), 1);
         assert_eq!(center.items()[0].body, "New incident");
+    }
+
+    #[test]
+    fn settings_save_failures_stay_visible_until_dismissed_or_saved() {
+        let now = Instant::now();
+        let mut center = Center::default();
+        let fail = |center: &mut Center| {
+            center.sync_condition(
+                Topic::Preferences,
+                Some("Not saved".into()),
+                Some(NoticeAction::Acknowledge),
+                now,
+            );
+        };
+        fail(&mut center);
+        fail(&mut center);
+        assert_eq!(center.items().len(), 1);
+        assert!(center.dismiss(center.items()[0].id));
+        fail(&mut center);
+        assert_eq!(center.items().len(), 1);
+        center.sync_condition(Topic::Preferences, None, None, now);
+        assert!(center.items().is_empty());
     }
 
     #[test]

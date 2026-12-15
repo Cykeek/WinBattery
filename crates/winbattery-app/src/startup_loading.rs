@@ -660,7 +660,7 @@ pub(crate) fn view(
         .relative()
         .when(!state.ready, |this| this.bg(rgba(p.bg)))
         .font_family(tokens::FONT_TEXT)
-        .font(design_font(tokens::FONT_TEXT))
+        .font(crate::assets::design_font(tokens::FONT_TEXT))
         .font_weight(gpui::FontWeight::NORMAL)
         .line_height(gpui::relative(tokens::LINE_HEIGHT))
         .text_color(rgba(p.text))
@@ -850,78 +850,14 @@ pub(crate) fn view(
         )
 }
 
-fn design_font(family: &'static str) -> gpui::Font {
-    let mut font = gpui::font(family);
-    font.features = gpui::FontFeatures(std::sync::Arc::new(vec![("kern".into(), 1)]));
-    font
-}
-
-// ponytail: built-in English labels only; use upstream tracking for localized/complex scripts.
 fn label_text(text: &str, size: u32, mono: bool, window: &gpui::Window) -> gpui::Div {
-    use gpui::{div, prelude::*, px};
-    let text = gpui::SharedString::from(text.to_owned());
-    let font = design_font(if mono {
-        "IBM Plex Mono"
+    use crate::tokens::{FONT_NUMBER, FONT_TEXT, startup};
+    let (font, height) = if mono {
+        (FONT_NUMBER, startup::ELAPSED_HEIGHT)
     } else {
-        crate::tokens::FONT_TEXT
-    });
-    let tracking = size as f32 * crate::tokens::startup::TRACKING;
-    let line = window.text_system().shape_line(
-        text.clone(),
-        px(size as f32),
-        &[gpui::TextRun {
-            len: text.len(),
-            font,
-            color: gpui::white(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
-        None,
-    );
-    let measured = line.width + px(text.chars().count().saturating_sub(1) as f32 * tracking);
-    div()
-        .w(measured)
-        .h(px(if mono {
-            crate::tokens::startup::ELAPSED_HEIGHT
-        } else {
-            crate::tokens::startup::BODY_HEIGHT
-        }))
-        .flex_shrink_0()
-        .relative()
-        .child(div().absolute().opacity(0.0).child(text))
-        .child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let x = bounds.origin.x + (bounds.size.width - measured) / 2.0;
-                    let baseline = bounds.origin.y
-                        + (bounds.size.height - line.ascent - line.descent) / 2.0
-                        + line.ascent
-                        + px(crate::tokens::startup::BASELINE_ADJUSTMENT);
-                    let color = window.text_style().color;
-                    for run in &line.runs {
-                        for glyph in &run.glyphs {
-                            let origin = gpui::point(
-                                x + glyph.position.x + px(glyph.index as f32 * tracking),
-                                baseline + glyph.position.y,
-                            );
-                            if let Err(error) = window.paint_glyph(
-                                origin,
-                                run.font_id,
-                                glyph.id,
-                                px(size as f32),
-                                color,
-                            ) {
-                                crate::log::error("app.startup_text", error.to_string());
-                            }
-                        }
-                    }
-                },
-            )
-            .w_full()
-            .h_full(),
-        )
+        (FONT_TEXT, startup::BODY_HEIGHT)
+    };
+    crate::assets::tracked_label(text, font, size, height, window)
 }
 
 #[cfg(test)]

@@ -1431,6 +1431,31 @@ fn bios_unknown_value_stale_current_policy_and_metadata_deny_writes() {
 }
 
 #[test]
+fn retry_after_uncertain_bios_edit_never_publishes_pre_edit_inventory() {
+    for unavailable in [false, true] {
+        let mut worker = worker(BiosPolicy::Always);
+        worker.inventory = Some(bios_fixture());
+        worker.inventory_at_ms = now_ms();
+        worker.write_uncertain = Some("BIOS write outcome unknown".into());
+        worker.write_uncertain_code = Some(Code::BiosWriteUncertain);
+        let mut actual = bios_fixture();
+        actual.settings[0].current = "Disable".into();
+        worker.provider.bios_inventory = Some(actual);
+        worker.provider.inventory_error = unavailable;
+
+        worker.resolve(ConflictResolution::Retry).unwrap();
+        let status = worker.status();
+        assert!(worker.provider.bios_writes.is_empty());
+        if unavailable {
+            assert!(status.inventory_error.is_some());
+            assert!(status.bios_controls.is_empty() && status.bios_features.is_empty());
+        } else {
+            assert_eq!(status.bios_controls[0].current, "Disable");
+        }
+    }
+}
+
+#[test]
 fn bios_accepted_mismatch_reports_partial_result_without_retry() {
     let mut worker = worker(BiosPolicy::Always);
     let inventory = bios_fixture();

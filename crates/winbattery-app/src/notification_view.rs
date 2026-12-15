@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::notifications::{Notice, NoticeAction, Severity};
-use crate::{Palette, WinBattery, measured_height, mono_text, next_tab, txt};
+use crate::{Palette, WinBattery, body_text, measured_height, next_tab, txt};
 
 const WIDTH: f32 = 415.0;
 const PADDING: f32 = 21.0;
@@ -232,14 +232,10 @@ impl WinBattery {
                 .status
                 .as_ref()
                 .is_some_and(crate::bios_controls::retry_available),
-            NoticeAction::RetryConflict | NoticeAction::UseBios => {
-                self.status.as_ref().is_some_and(|status| {
-                    matches!(
-                        status.conflict,
-                        winbattery_core::conflict::ConflictState::Degraded { .. }
-                    )
-                })
-            }
+            NoticeAction::RetryConflict | NoticeAction::UseBios => self
+                .status
+                .as_ref()
+                .is_some_and(crate::bios_controls::conflict_actionable),
             _ => false,
         }
     }
@@ -397,9 +393,9 @@ impl WinBattery {
                     .pr(px(layout.close_size))
                     .line_clamp(2),
             )
-            .child(mono_text(notice.body.clone(), layout.body_size, p.muted).whitespace_normal());
+            .child(body_text(notice.body.clone(), layout.body_size, p.muted).whitespace_normal());
         if let Some(detail) = &notice.detail {
-            text = text.child(txt(detail.clone(), layout.detail_size, p.muted).line_clamp(2));
+            text = text.child(body_text(detail.clone(), layout.detail_size, p.muted).line_clamp(2));
         }
         if notice.action.as_ref().is_some_and(|action| {
             matches!(
@@ -407,7 +403,7 @@ impl WinBattery {
                 NoticeAction::SetLimit(_) | NoticeAction::Restore | NoticeAction::ConfirmBios(_)
             ) && !self.notification_action_enabled(action)
         }) {
-            text = text.child(txt(
+            text = text.child(body_text(
                 if self.busy {
                     "Waiting for the current request…"
                 } else {
