@@ -151,7 +151,7 @@ pub(crate) fn service_unresponsive(code: winbattery_core::error_codes::Diagnosti
 impl Notice {
     pub(crate) fn clipboard_text(&self) -> String {
         format!(
-            "WinBattery\n{}\nRefresh status and inspect Settings → Last change before retrying. A change may already have applied. See ERROR_CODES.md for troubleshooting.",
+            "WinBattery\n{}\nCheck the latest status and inspect Settings → Last change before retrying. A change may already have applied. See ERROR_CODES.md for troubleshooting.",
             self.body
         )
     }

@@ -317,44 +317,29 @@ impl WinBattery {
             .status
             .as_ref()
             .filter(|_| self.startup == Startup::Ready);
-        let unavailable = status.is_none_or(|s| s.provider.is_none());
-        let refresh = self.settings_tab != SettingsTab::Charging
-            || unavailable
-            || status.is_some_and(|s| {
-                !bios_controls::current_support(s, winbattery_core::now_ms())
-                    || s.inventory_error.is_some()
-                    || s.provider_error.is_some()
-            });
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .relative()
-                    .top(px(1.0))
-                    .child(
-                        txt("Settings", 22, p.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .line_height(px(26.0)),
+        let header = div().flex().items_center().gap(px(12.0)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .relative()
+                .top(px(1.0))
+                .child(
+                    txt("Settings", 22, p.text)
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(26.0)),
+                )
+                .child(
+                    body_text(
+                        "What the service enforces, and how you read it back.",
+                        12,
+                        p.muted,
                     )
-                    .child(
-                        body_text(
-                            "What the service enforces, and how you read it back.",
-                            12,
-                            p.muted,
-                        )
-                        .line_height(px(14.0)),
-                    ),
-            )
-            .when(refresh, |h| {
-                h.child(view.action("Refresh now", cx, self.busy, |app, cx| app.refresh(cx)))
-            });
+                    .line_height(px(14.0)),
+                ),
+        );
         let body = div()
             .w_full()
             .px(px(inset))
@@ -988,7 +973,7 @@ impl Settings<'_> {
         let description = if app.busy {
             "Waiting for confirmed Windows state…"
         } else if state.is_none() {
-            "Windows telemetry state unavailable. Refresh to check the DiagTrack service."
+            "Windows telemetry state unavailable. It will update automatically when the service reports it."
         } else {
             "Changes Windows diagnostic collection system-wide. Windows must confirm both status and startup type."
         };
@@ -1070,9 +1055,9 @@ impl Settings<'_> {
             let reason = if status.is_some() {
                 "No writable provider answered. The service reports observation only, so writes stay disabled. Measurements below are still read."
             } else {
-                "Refresh to reconnect to the service. Firmware writes are disabled until a current status is available."
+                "Waiting to reconnect to the service. Firmware writes are disabled until a current status is available."
             };
-            vec![
+            let mut offline = vec![
                 self.card()
                     .gap(px(6.0))
                     .child(
@@ -1082,7 +1067,17 @@ impl Settings<'_> {
                     )
                     .child(body_text(reason, 11, self.p.muted).line_height(px(13.0))),
                 self.card().child(self.recovery(app, status, cx)),
-            ]
+            ];
+            if let Some(control) = bios_controls::charging_row(&app.bios_rows) {
+                offline.insert(
+                    1,
+                    self.section(
+                        "BIOS settings",
+                        [self.bios_control(control, None, app.busy, cx)],
+                    ),
+                );
+            }
+            offline
         };
         cards.push(self.sources(status));
         let advanced = Settings {
@@ -1127,7 +1122,9 @@ impl Settings<'_> {
             "Enabled firmware battery limit services",
             policy,
         )];
-        rows.push(self.named_bios_control("Battery Care", Some(status), app.busy, cx));
+        if let Some(control) = bios_controls::charging_row(&app.bios_rows) {
+            rows.push(self.bios_control(control, Some(status), app.busy, cx));
+        }
         if matches!(status.conflict, ConflictState::Degraded { .. }) {
             let disabled = app.busy || !bios_controls::conflict_actionable(status);
             let actions = div()
@@ -1174,33 +1171,6 @@ impl Settings<'_> {
         card
     }
 
-    fn named_bios_control(
-        &self,
-        name: &'static str,
-        status: Option<&StatusSnapshot>,
-        busy: bool,
-        cx: &mut Context<WinBattery>,
-    ) -> Div {
-        if let Some(status) = status {
-            if let Some(control) = status
-                .bios_controls
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
-            {
-                return self.bios_control(control, status, busy, cx);
-            }
-        }
-        self.row(
-            name,
-            if status.is_some_and(bios_controls::inventory_confirmed) {
-                "Not reported by this firmware."
-            } else {
-                "Firmware setting unverified."
-            },
-            self.toggle(name, ["Disabled", "Enabled"], None, true, cx, |_, _, _| {}),
-        )
-    }
-
     fn advanced(
         &self,
         app: &WinBattery,
@@ -1208,8 +1178,7 @@ impl Settings<'_> {
         cx: &mut Context<WinBattery>,
     ) -> Div {
         use winbattery_core::bios::BiosAuthentication as Auth;
-        let fresh = status.filter(|s| bios_controls::inventory_confirmed(s));
-        let auth_state = fresh.map(|s| s.bios_authentication).unwrap_or_default();
+        let auth_state = status.map(|s| s.bios_authentication).unwrap_or_default();
         let auth = match auth_state {
             Auth::Unknown => "Unknown",
             Auth::NotRequired => "Not required",
@@ -1269,43 +1238,9 @@ impl Settings<'_> {
         } else {
             self.value(auth).font_family(tokens::FONT_NUMBER)
         };
-        let remaining = fresh
-            .and_then(|s| {
-                s.bios_controls
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case("Battery Remaining Time"))
-            })
-            .map_or("Unknown", |c| match c.current.as_str() {
-                "Enable" => "Enabled",
-                "Disable" => "Disabled",
-                "" => "Unknown",
-                other => other,
-            });
-        let mut rows = vec![
-            self.row("BIOS Authentication", description, control),
-            self.named_bios_control("Adaptive Battery Extender", status, app.busy, cx),
-            self.row(
-                "Battery Remaining Time",
-                "Reported by the service. This firmware setting is read-only.",
-                self.value(remaining.to_owned())
-                    .font_family(tokens::FONT_NUMBER),
-            ),
-        ];
-        if let Some(status) = fresh {
-            for control in &status.bios_controls {
-                if control.blocked_reason.is_none()
-                    && ![
-                        "Battery Care",
-                        "Adaptive Battery Extender",
-                        "Adaptive Battery Extender Status",
-                        "Battery Remaining Time",
-                    ]
-                    .iter()
-                    .any(|name| control.name.eq_ignore_ascii_case(name))
-                {
-                    rows.push(self.bios_control(control, status, app.busy, cx));
-                }
-            }
+        let mut rows = vec![self.row("BIOS Authentication", description, control)];
+        for control in bios_controls::advanced_rows(&app.bios_rows) {
+            rows.push(self.bios_control(control, status, app.busy, cx));
         }
         self.section("Advanced Settings", rows)
     }
@@ -1313,12 +1248,15 @@ impl Settings<'_> {
     fn bios_control(
         &self,
         control: &BiosControl,
-        status: &StatusSnapshot,
+        status: Option<&StatusSnapshot>,
         busy: bool,
         cx: &mut Context<WinBattery>,
     ) -> Div {
-        let blocked = bios_controls::control_block(status, control, busy);
-        let known = bios_controls::inventory_confirmed(status);
+        let blocked = match status {
+            Some(status) => bios_controls::control_block(status, control, busy),
+            None => Some("Service status unavailable; BIOS edits are disabled.".into()),
+        };
+        let known = status.is_some_and(bios_controls::inventory_confirmed);
         let mut row = if let Some([off, on]) = binary_choices(control) {
             let selected = if !known {
                 None
@@ -1397,11 +1335,13 @@ impl Settings<'_> {
         }
         if let Some(reason) = blocked.filter(|reason| {
             !busy
-                && !(status.bios_authentication
-                    == winbattery_core::bios::BiosAuthentication::Required
-                    && reason == winbattery_core::bios::AUTH_REQUIRED)
-                && status.inventory_error.is_none()
-                && bios_controls::restore_block(Some(status)).is_none()
+                && status.is_some_and(|status| {
+                    status.inventory_error.is_none()
+                        && bios_controls::restore_block(Some(status)).is_none()
+                        && !(status.bios_authentication
+                            == winbattery_core::bios::BiosAuthentication::Required
+                            && reason == winbattery_core::bios::AUTH_REQUIRED)
+                })
         }) {
             row = div()
                 .child(row)

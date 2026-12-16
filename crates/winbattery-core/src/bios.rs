@@ -85,7 +85,10 @@ impl BiosSetting {
             return Err("Setting is read-only, protected, or hidden".into());
         }
         if self.current.is_empty() || self.current != expected_current {
-            return Err("Setting changed or is unreadable; refresh before editing".into());
+            return Err(
+                "Setting changed or is unreadable; wait for the next status update before editing"
+                    .into(),
+            );
         }
         if value.is_empty() || value.len() > 1024 || !self.possible.iter().any(|v| v == value) {
             return Err("Value is not one of the firmware's enumerated choices".into());
@@ -129,9 +132,10 @@ impl BiosInventory {
                 name: s.name.clone(),
                 current: s.current.clone(),
                 possible: s.possible.clone(),
-                blocked_reason: self
-                    .edit_block()
-                    .or_else(|| s.validate_edit(&s.current, &s.current).err()),
+                blocked_reason: s
+                    .validate_edit(&s.current, &s.current)
+                    .err()
+                    .or_else(|| self.edit_block()),
                 recommendation: None,
             })
             .collect()
@@ -360,7 +364,18 @@ mod tests {
         let mut inv = inventory();
         inv.settings[0].read_only = true;
         assert!(inv.controls()[0].blocked_reason.is_some());
+        inv.authentication = BiosAuthentication::Required;
+        assert_ne!(
+            inv.controls()[0].blocked_reason.as_deref(),
+            Some(AUTH_REQUIRED),
+            "authentication must not hide a permanent metadata block"
+        );
         inv.settings[0].read_only = false;
+        assert_eq!(
+            inv.controls()[0].blocked_reason.as_deref(),
+            Some(AUTH_REQUIRED)
+        );
+        inv.authentication = BiosAuthentication::NotRequired;
         inv.settings[0].current.clear();
         assert!(inv.controls()[0].blocked_reason.is_some());
     }

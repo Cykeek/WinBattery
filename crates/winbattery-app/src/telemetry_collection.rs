@@ -22,7 +22,7 @@ fn confirmed(
         Ok(Response::TelemetryCollection { error, .. }) => Err(DiagnosticError::new(
             Code::OutcomeUnknown,
             error.clone().unwrap_or_else(|| {
-                "DiagTrack change not confirmed; refresh before retrying".into()
+                "DiagTrack change not confirmed; wait for the next status update before retrying".into()
             }),
         )),
         Ok(Response::Error { message, code }) => Err(DiagnosticError::new(
@@ -32,7 +32,7 @@ fn confirmed(
         Err(error) => Err(error.clone()),
         _ => Err(DiagnosticError::new(
             Code::InvalidResponse,
-            "DiagTrack outcome unknown; refresh before retrying",
+            "DiagTrack outcome unknown; wait for the next status update before retrying",
         )),
     }
 }

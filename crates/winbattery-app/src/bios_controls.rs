@@ -104,7 +104,7 @@ pub(crate) fn restore_block(status: Option<&StatusSnapshot>) -> Option<String> {
     match status {
         Some(status) => write_block(status).or_else(|| {
             (!current_support(status, winbattery_core::now_ms()))
-                .then(|| "Refresh to confirm current provider support and battery state.".into())
+                .then(|| "Waiting for current provider support and battery state.".into())
         }),
         None => Some("Service status unavailable; restore is disabled.".into()),
     }
@@ -151,7 +151,8 @@ pub(super) fn control_block(
         })
         .or_else(|| control.blocked_reason.clone())
         .or_else(|| {
-            (!inventory_confirmed(status)).then(|| "Refresh BIOS inventory before editing.".into())
+            (!inventory_confirmed(status))
+                .then(|| "Waiting for current BIOS inventory before editing.".into())
         })
         .or_else(|| match status.bios_authentication {
             winbattery_core::bios::BiosAuthentication::Authenticated
@@ -172,6 +173,59 @@ pub(super) fn control_block(
                 .then(|| "Firmware supplied no enumerated choices.".into())
         })
         .or_else(|| busy.then(|| "A service request is in progress.".into()))
+}
+
+fn is_editable_setting(control: &BiosControl) -> bool {
+    use winbattery_core::bios::BiosFeatureKind;
+    matches!(
+        control.blocked_reason.as_deref(),
+        None | Some(winbattery_core::bios::AUTH_REQUIRED)
+    ) && !matches!(
+        winbattery_core::classify::classify_name(&control.name),
+        BiosFeatureKind::ChargeStatus | BiosFeatureKind::DisplayOnly
+    )
+}
+
+/// Settings that can be edited once the service is writable and authenticated.
+/// `None` means the snapshot cannot establish eligibility (inventory read failed
+/// or authentication metadata is unknown), so callers keep the previously
+/// confirmed rows disabled instead of dropping them.
+pub(super) fn editable_controls(status: &StatusSnapshot) -> Option<Vec<BiosControl>> {
+    if status.inventory_error.is_some()
+        || status.bios_captured_at_ms == 0
+        || status.bios_authentication == winbattery_core::bios::BiosAuthentication::Unknown
+    {
+        return None;
+    }
+    Some(
+        status
+            .bios_controls
+            .iter()
+            .filter(|control| is_editable_setting(control))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Replace the cached Settings rows only when the snapshot can establish
+/// eligibility. Outages keep the previous rows visible and disabled.
+pub(super) fn update_settings_rows(last: &mut Vec<BiosControl>, status: &StatusSnapshot) {
+    if let Some(rows) = editable_controls(status) {
+        *last = rows;
+    }
+}
+
+pub(super) fn advanced_rows(controls: &[BiosControl]) -> Vec<&BiosControl> {
+    controls
+        .iter()
+        .filter(|control| !control.name.eq_ignore_ascii_case("Battery Care"))
+        .collect()
+}
+
+pub(super) fn charging_row(controls: &[BiosControl]) -> Option<&BiosControl> {
+    controls
+        .iter()
+        .find(|control| control.name.eq_ignore_ascii_case("Battery Care"))
 }
 
 impl WinBattery {
@@ -218,11 +272,12 @@ impl WinBattery {
 
     pub(crate) fn confirm_bios_edit(&mut self, edit: PendingEdit, cx: &mut Context<Self>) {
         if !self.bios_edit_allowed(&edit) {
-            self.replies.action_error =
-                Some("Setting changed or is blocked. Refresh before editing.".into());
+            self.replies.action_error = Some(
+                "Setting changed or is blocked. Check the updated status before editing.".into(),
+            );
             self.notifications.push(
                 "Change not sent".into(),
-                "Setting changed or is blocked. Refresh before editing.".into(),
+                "Setting changed or is blocked. Check the updated status before editing.".into(),
                 None,
                 crate::notifications::Severity::Warning,
                 Some(crate::notifications::NoticeAction::Refresh),
@@ -453,5 +508,75 @@ mod tests {
         assert!(control_block(&status, &control, false).is_some());
         status.provider = None;
         assert!(write_block(&status).unwrap().contains("observation only"));
+    }
+
+    #[test]
+    fn settings_list_only_editable_bios_controls_through_outages() {
+        use winbattery_core::bios::BiosAuthentication as Auth;
+        let control = |name: &str, blocked_reason: Option<&str>| BiosControl {
+            id: name.into(),
+            name: name.into(),
+            current: "Enable".into(),
+            possible: vec!["Disable".into(), "Enable".into()],
+            blocked_reason: blocked_reason.map(str::to_owned),
+            recommendation: None,
+        };
+        let mut s = status();
+        s.bios_authentication = Auth::Required;
+        s.bios_controls = vec![
+            control(
+                "Adaptive Battery Extender",
+                Some(winbattery_core::bios::AUTH_REQUIRED),
+            ),
+            control(
+                "Battery Remaining Time",
+                Some("Setting is read-only, protected, or hidden"),
+            ),
+            control(
+                "Adaptive Battery Extender Status",
+                Some("Setting is read-only, protected, or hidden"),
+            ),
+            control("Battery Care", Some(winbattery_core::bios::AUTH_REQUIRED)),
+        ];
+        let rows = editable_controls(&s).unwrap();
+        assert_eq!(
+            advanced_rows(&rows)
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Adaptive Battery Extender"]
+        );
+        assert_eq!(charging_row(&rows).unwrap().name, "Battery Care");
+        s.bios_authentication = Auth::Authenticated;
+        s.bios_controls[0].blocked_reason = None;
+        s.bios_controls[3].blocked_reason = None;
+        let rows = editable_controls(&s).unwrap();
+        assert_eq!(advanced_rows(&rows).len(), 1);
+        assert_eq!(charging_row(&rows).unwrap().name, "Battery Care");
+        s.bios_controls[3].blocked_reason =
+            Some("Physical-presence requirement is enabled or unknown".into());
+        let rows = editable_controls(&s).unwrap();
+        assert!(charging_row(&rows).is_none());
+        let mut cached = rows;
+        s.inventory_error = Some("temporary read failure".into());
+        assert!(editable_controls(&s).is_none());
+        update_settings_rows(&mut cached, &s);
+        assert_eq!(advanced_rows(&cached).len(), 1);
+        assert!(charging_row(&cached).is_none());
+        s.inventory_error = None;
+        s.bios_authentication = Auth::Unknown;
+        assert!(editable_controls(&s).is_none());
+        update_settings_rows(&mut cached, &s);
+        assert_eq!(advanced_rows(&cached).len(), 1);
+        s.bios_authentication = Auth::NotRequired;
+        s.bios_captured_at_ms = 0;
+        assert!(editable_controls(&s).is_none());
+        update_settings_rows(&mut cached, &s);
+        assert_eq!(advanced_rows(&cached).len(), 1);
+        s.bios_captured_at_ms = 1;
+        s.bios_controls[0].blocked_reason =
+            Some("Setting is read-only, protected, or hidden".into());
+        update_settings_rows(&mut cached, &s);
+        assert!(advanced_rows(&cached).is_empty());
     }
 }

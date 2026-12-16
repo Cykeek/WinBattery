@@ -1424,6 +1424,39 @@ fn bios_auth_failure_redacts_provider_detail_from_reply_and_diagnostics() {
 }
 
 #[test]
+fn bios_auth_rejection_keeps_service_writable_for_an_explicit_retry() {
+    let mut worker = locked_worker(BiosPolicy::Always);
+    worker.provider.auth_error = Some(BiosWriteError::NotSubmitted(ProviderError::Write(
+        "SetBIOSSetting rejected the request with code 6; no retry performed".into(),
+    )));
+    let rejected = authenticate(&mut worker, AUTH_MARKER);
+    assert!(matches!(
+        rejected,
+        Response::Error {
+            code: Some(Code::BiosEditRejected),
+            ..
+        }
+    ));
+    assert!(worker.write_uncertain.is_none());
+    let status = worker.status();
+    assert_eq!(status.bios_authentication, BiosAuthentication::Required);
+    assert_eq!(
+        status.effective,
+        winbattery_core::policy::EffectiveMode::Enforce
+    );
+    assert!(status.provider_error.is_none());
+    assert!(matches!(
+        authenticate(&mut worker, AUTH_MARKER),
+        Response::Ok
+    ));
+    assert_eq!(worker.provider.auth_calls, 2);
+    assert_eq!(
+        worker.status().bios_authentication,
+        BiosAuthentication::Authenticated
+    );
+}
+
+#[test]
 fn bios_auth_submitted_uncertainty_blocks_resubmission_and_retry_never_replays() {
     let mut worker = locked_worker(BiosPolicy::Always);
     worker.provider.auth_error = Some(BiosWriteError::Submitted(ProviderError::Write(

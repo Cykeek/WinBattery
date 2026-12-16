@@ -60,7 +60,9 @@ fn read_native() -> TelemetryCollection {
 
 pub async fn read() -> TelemetryCollection {
     let Ok(permit) = OPERATIONS.try_acquire() else {
-        return unavailable("DiagTrack operation pending; refresh after completion");
+        return unavailable(
+            "DiagTrack operation pending; current state unavailable until it completes",
+        );
     };
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -121,7 +123,7 @@ fn apply_native(enabled: bool) -> Result<()> {
         }
         anyhow::ensure!(
             Instant::now() < deadline,
-            "DiagTrack change not confirmed within eight seconds; refresh before retrying"
+            "DiagTrack change not confirmed within eight seconds; wait for the next status update before retrying"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -153,7 +155,7 @@ pub async fn set(enabled: bool) -> Response {
         return changed_response(
             enabled,
             Err(anyhow::anyhow!(
-                "DiagTrack operation already pending; refresh before retrying"
+                "DiagTrack operation already pending; wait for the next status update before retrying"
             )),
             unavailable("Operation pending"),
         );
@@ -168,7 +170,7 @@ pub async fn set(enabled: bool) -> Response {
         _ => changed_response(
             enabled,
             Err(anyhow::anyhow!(
-                "DiagTrack outcome unknown; refresh before retrying"
+                "DiagTrack outcome unknown; wait for the next status update before retrying"
             )),
             unavailable("Operation did not return"),
         ),

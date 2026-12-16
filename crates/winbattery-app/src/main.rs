@@ -181,6 +181,10 @@ struct WinBattery {
     bios_auth_state: BiosAuthState,
     bios_auth_epoch: u64,
     bios_auth_focus_pending: bool,
+    /// Rows that passed metadata eligibility on the last confirmed inventory.
+    /// Kept for disabled display while the service is stale, offline, or its
+    /// inventory read fails, so rows do not vanish between polls.
+    bios_rows: Vec<winbattery_core::bios::BiosControl>,
     status: Option<StatusSnapshot>,
     error: Option<DiagnosticError>,
     replies: reply_order::ReplyOrder,
@@ -250,6 +254,7 @@ impl WinBattery {
             bios_auth_state: BiosAuthState::Idle,
             bios_auth_epoch: 0,
             bios_auth_focus_pending: false,
+            bios_rows: Vec::new(),
             status: None,
             error: None,
             replies: reply_order::ReplyOrder::default(),
@@ -482,6 +487,7 @@ impl WinBattery {
                     {
                         self.bios_auth_error = None;
                     }
+                    bios_controls::update_settings_rows(&mut self.bios_rows, &status);
                     self.status = Some(*status);
                     self.error = None;
                     None
@@ -660,7 +666,7 @@ impl WinBattery {
                 } else {
                     Code::InvalidResponse
                 },
-                "Outcome unknown: the service returned no expected result. Refresh before deciding what to do; do not retry automatically.",
+                "Outcome unknown: the service returned no expected result. Wait for the status update before deciding what to do; do not retry automatically.",
             )),
         };
         if mutating
@@ -680,9 +686,9 @@ impl WinBattery {
         };
         if let Some(error) = &error {
             if not_attempted && error.code == Code::WriteUncertain {
-                detail = Some("This request was not attempted. A prior firmware change remains unconfirmed; refresh status before recovery.".into());
+                detail = Some("This request was not attempted. A prior firmware change remains unconfirmed; check the updated status before recovery.".into());
             } else if notifications::uncertain(error.code) {
-                detail = Some("Outcome unknown. Refresh status before retrying; the change may already have applied.".into());
+                detail = Some("Outcome unknown. Wait for the status update before retrying; the change may already have applied.".into());
             }
         }
         self.notifications.push(
@@ -765,13 +771,16 @@ impl WinBattery {
                 ),
             );
             self.replies.action_error = Some(format!(
-                "{}: No compatible service status. Refresh before changing settings.",
+                "{}: No compatible service status. Controls stay disabled until a compatible status arrives.",
                 Code::MissingStatus
             ));
             self.notifications.push(
                 "Action Status".into(),
                 notifications::process_message(Some(Code::MissingStatus), None),
-                Some("No compatible service status. Refresh before changing settings.".into()),
+                Some(
+                    "No compatible service status. Controls stay disabled until a compatible status arrives."
+                        .into(),
+                ),
                 notifications::Severity::Warning,
                 Some(notifications::NoticeAction::CopyError),
                 Instant::now(),
@@ -793,7 +802,7 @@ impl WinBattery {
                 .spawn(async move { (client::request(&request), request) })
                 .await;
 
-            let accepted = this
+            let refresh_after = this
                 .update(cx, |this, cx| {
                     if !this.replies.accepts(epoch) {
                         return false;
@@ -804,11 +813,11 @@ impl WinBattery {
                         this.schedule_bios_auth_close(cx);
                     }
                     cx.notify();
-                    true
+                    then_refresh && Self::refresh_after_action(&request, this.bios_auth_state)
                 })
                 .unwrap_or(false);
 
-            if accepted && then_refresh {
+            if refresh_after {
                 let _ = this.update(cx, |this, cx| this.refresh(cx));
             }
         })
@@ -850,6 +859,12 @@ impl WinBattery {
             });
         })
         .detach();
+    }
+
+    /// A refused authentication stays in its overlay for an immediate retry,
+    /// so do not start a status request that holds the busy gate in the meantime.
+    fn refresh_after_action(request: &Request, state: BiosAuthState) -> bool {
+        !matches!(request, Request::AuthenticateBios { .. }) || state == BiosAuthState::Success
     }
 
     fn send(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -4664,5 +4679,33 @@ mod palette_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::{BiosAuthState, Request, WinBattery};
+
+    #[test]
+    fn rejected_authentication_skips_post_action_refresh() {
+        let auth = Request::AuthenticateBios {
+            password: Default::default(),
+        };
+        assert!(!WinBattery::refresh_after_action(
+            &auth,
+            BiosAuthState::Rejected
+        ));
+        assert!(!WinBattery::refresh_after_action(
+            &auth,
+            BiosAuthState::Unconfirmed
+        ));
+        assert!(WinBattery::refresh_after_action(
+            &auth,
+            BiosAuthState::Success
+        ));
+        assert!(WinBattery::refresh_after_action(
+            &Request::GetStatus,
+            BiosAuthState::Rejected
+        ));
     }
 }

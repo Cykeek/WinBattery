@@ -407,7 +407,7 @@ impl WinBattery {
                 if self.busy {
                     "Waiting for the current request…"
                 } else {
-                    "State changed or unavailable. Cancel, refresh, then choose again."
+                    "State changed or unavailable. Cancel, wait for the automatic status update, then choose again."
                 },
                 layout.detail_size,
                 p.muted,

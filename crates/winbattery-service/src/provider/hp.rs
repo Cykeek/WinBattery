@@ -965,12 +965,23 @@ impl HpProvider {
         let code = result
             .get_u32("Return")
             .map_err(|e| BiosWriteError::Submitted(ProviderError::Write(e.to_string())))?;
-        if code != 0 {
-            return Err(BiosWriteError::Submitted(ProviderError::Write(format!(
-                "SetBIOSSetting returned {code}; no retry performed"
-            ))));
-        }
-        Ok(())
+        set_bios_setting_result(code)
+    }
+}
+
+/// HP's documented SetBIOSSetting return codes. Unsupported (1), invalid
+/// parameter (5), and access denied (6, which HP also returns for a rejected
+/// password) are definite refusals that never change the setting. Unspecified
+/// (2), timeout (3), failed (4), and undocumented codes stay uncertain.
+fn set_bios_setting_result(code: u32) -> Result<(), BiosWriteError> {
+    match code {
+        0 => Ok(()),
+        1 | 5 | 6 => Err(BiosWriteError::NotSubmitted(ProviderError::Write(format!(
+            "SetBIOSSetting rejected the request with code {code}; no retry performed"
+        )))),
+        _ => Err(BiosWriteError::Submitted(ProviderError::Write(format!(
+            "SetBIOSSetting returned {code}; no retry performed"
+        )))),
     }
 }
 
@@ -1105,6 +1116,29 @@ fn remaining_seconds(status: &SYSTEM_POWER_STATUS) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_bios_setting_return_codes_separate_rejections_from_uncertainty() {
+        assert!(set_bios_setting_result(0).is_ok());
+        for code in [1, 5, 6] {
+            assert!(
+                matches!(
+                    set_bios_setting_result(code),
+                    Err(BiosWriteError::NotSubmitted(_))
+                ),
+                "code {code}"
+            );
+        }
+        for code in [2, 3, 4, 7, u32::MAX] {
+            assert!(
+                matches!(
+                    set_bios_setting_result(code),
+                    Err(BiosWriteError::Submitted(_))
+                ),
+                "code {code}"
+            );
+        }
+    }
 
     #[test]
     fn battery_watts_require_valid_units_identity_and_direction() {

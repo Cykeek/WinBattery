@@ -447,7 +447,7 @@ pub(crate) fn require_protocol(version: u32) -> Result<(), DiagnosticError> {
         Err(DiagnosticError::new(
             DiagnosticCode::ProtocolMismatch,
             format!(
-                "Unsupported service protocol {version}; this app requires {PROTOCOL_VERSION}. Controls are disabled. Update the service and refresh."
+                "Unsupported service protocol {version}; this app requires {PROTOCOL_VERSION}. Controls are disabled. Update the service and restart WinBattery."
             ),
         ))
     }
@@ -536,7 +536,7 @@ fn exchange_with_deadline(
         return Err(DiagnosticError::new(
             DiagnosticCode::RequestTimeout,
             if is_mutation(request) {
-                "Outcome unknown: the service request timed out. The change may have been applied. Refresh before deciding what to do; do not retry automatically."
+                "Outcome unknown: the service request timed out. The change may have been applied. Wait for the status update before deciding what to do; do not retry automatically."
             } else {
                 "The service did not answer before the request deadline."
             },
@@ -547,7 +547,7 @@ fn exchange_with_deadline(
             DiagnosticError::new(
                 error.code,
                 format!(
-                    "Outcome unknown: {}. The change may have been applied. Refresh before deciding what to do; do not retry automatically.",
+                    "Outcome unknown: {}. The change may have been applied. Wait for the status update before deciding what to do; do not retry automatically.",
                     error.message
                 ),
             )
