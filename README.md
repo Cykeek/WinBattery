@@ -1,218 +1,225 @@
 # WinBattery
 
-A Windows battery charge limiter built in Rust and GPUI, with a Fluent / WinUI 3
-interface and an HP firmware provider.
+WinBattery is a Windows app that helps you limit how much your laptop battery charges while plugged in. Choose an 80%, 85%, 90%, or 95% charge limit, see whether charging actually stopped, and keep the limit active after closing the window.
 
-WinBattery keeps the battery inside a configurable charge band instead of
-sitting at 100% on AC. It stops charging at the limit and resumes a few points
-lower, reducing time spent at a high state of charge.
+WinBattery reduces time spent at a high charge level. Charging control requires supported hardware and firmware; it is not a universal battery-life guarantee.
 
-## Safety model
+## What it does
 
-For diagnostic codes, causes, safe recovery, and maintenance rules, see [Troubleshooting codes](ERROR_CODES.md).
+- **Charge limits:** choose 80%, 85%, 90%, or 95%. WinBattery stops charging at the limit and resumes when the battery falls to 5 percentage points below it (for example, stop at 80%, resume at 75%).
+- **Measured status:** Home shows the current charge, measured power and charging state, battery health, estimated app usage, charging speed, and a 7-day routine history.
+- **Background enforcement:** a Windows service keeps enforcing the limit when the app window is closed or the app exits.
+- **BIOS controls where available:** Settings can display eligible battery-related BIOS settings exposed by the firmware, with confirmation and read-back checks.
+- **Clear failure states:** missing or stale readings are shown as unknown, not zero or confirmed. Firmware write outcomes are reported separately from settings persistence and read-back.
+- **Keyboard and display options:** keyboard navigation, visible focus, and an interface scale from 100% to 200% that is independent of Windows scaling.
 
-- The UI never writes firmware. A LocalSystem Windows service owns the provider
-  and the enforcement loop; the app talks to it over a named pipe.
-- The app asks for elevation when it launches and installs the service itself: it
-  copies the shipped service binary into `%ProgramFiles%\WinBattery`, registers
-  SCM against that copy, and starts it. A standard account cannot replace that
-  image, and the folder's ACL is what enforces it.
-- The window trusts a number only after the pipe's server is proved to be the
-  LocalSystem service (server process id, then its token user SID); a second
-  process answering on that name is refused with a sentence, not drawn.
-- All mutations pass through one serialized service worker. Policy, capabilities,
-  fresh telemetry and input values are checked before firmware calls. Dry runs
-  and Monitor only perform no firmware writes.
-- Every firmware write is verified with a read-back. Two mismatches, or sustained
-  charging above the limit while inhibit is active, latch the service into a
-  degraded state: it stops enforcing. Outside Monitor only, one automatic recovery
-  attempt requests Auto; a failed attempt is reported, never retried blindly.
-- Mutation replies separate completion, settings persistence, firmware acceptance
-  and read-back. A timeout means the outcome is unknown, not that nothing changed.
-  No automatic rollback follows a partial firmware operation.
-- The service's record of charging days is sealed with a key only the service can
-  read; a record that does not match its seal is reported as an incident, never
-  drawn as history.
+## Compatibility
 
-## Architecture
+**Tested hardware:** WinBattery's charge control has been tested on an HP Laptop 15-fc0xxx (board 8B2F, BIOS F.25). Charging control requires this verified hardware and firmware profile plus a successful firmware probe. Other devices and BIOS versions may behave differently, even within the same manufacturer. On unsupported hardware, the app shows an unsupported-device notice and exits without attempting firmware writes.
 
-```
-crates/
-  winbattery-core/     domain types, charge band, charge classification, trend, history and seal
-  winbattery-service/  HP WMI provider, BIOS inventory, enforcement loop, named pipe, record, SCM host
-  winbattery-app/      GPUI desktop app (Home + Settings), pipe client, tray, elevation, service install
-```
+Only one charging profile is currently implemented. No Lenovo, Dell, or Asus firmware adapters are included.
 
-Delivery is one elevated app. Its first launch stages and registers the service,
-claims a single-instance mutex before the UAC prompt, and keeps the window and the
-tray icon in step with the service's real state. Closing the window follows the
-owner's preference: keep running in the tray, or exit.
+## How charging control works
 
-### HP protocol
+WinBattery uses the laptop's binary charge inhibit/auto switch plus a software charge band. It does not set a firmware charge percentage and does not force the battery to discharge.
 
-Verified on an HP Laptop 15-fc0xxx (board 8B2F, BIOS F.25):
+- At or above the selected limit on AC power, the service inhibits charging.
+- When the battery falls to 5 points below the limit, the service returns control to the firmware so charging can resume.
+- If you lower the limit below the current charge level, WinBattery asks for confirmation. Further charging stops, and the battery stays at its current level until it drains below the resume point on battery power.
+- If enforcement is paused, degraded, or unknown, do not rely on the selected limit. Use the laptop's BIOS charging controls if needed.
 
-- `root\wmi:hpqBIntM` exposes `hpqBIOSInt4`.
-- `InData` is an embedded `hpqBDataIn` instance.
-- `Command` 1 reads, 2 writes; `CommandType` 0x2B; `Size` 4.
-- `hpqBData` is a little-endian u32 with the mode in bits 15:8:
-  - `0x0000` — auto (firmware controls charging)
-  - `0x0500` — inhibit charging
-- `OutData` is a `hpqBDataOut4` with `rwReturnCode`, `Sign` and `Data`.
-- The call must target the `hpqBIntM` **instance**, not the class path.
-- A raw value without the mode shift is a silent no-op, so read-back verification
-  is mandatory.
+The service alone writes firmware. The app displays the service's measured state and sends requests over a named pipe; it never writes firmware directly.
 
-The built-in writable profile requires that manufacturer, model, board and BIOS
-version, plus a valid protocol probe. Detection alone never enables writing.
-Other hardware remains observable as unsupported; no speculative vendor fallback
-is used. Optional BIOS inventory failure does not disable verified charging control.
+## Getting started
 
-### BIOS settings
+WinBattery is delivered as two executables that must stay together:
 
-The service inventories `root\HP\InstrumentedBIOS:HP_BIOSEnumeration` and uses
-`HP_BIOSSettingInterface.SetBIOSSetting` only for enumerated settings whose fresh
-metadata permits editing. Clients send setting IDs, expected current values and
-enumerated choices; raw WMI paths and method names are never accepted from clients.
+- `winbattery-app.exe`
+- `winbattery-service.exe`
 
-Unknown protection metadata, unreadable password state, physical-presence
-requirements, prerequisites, hidden or read-only settings deny edits. When a setup
-password is required, **Settings → Charging → Advanced Settings → Authenticate**
-submits the existing password with a same-value firmware write to an eligible
-battery setting and checks fresh read-back. Only the running service retains the
-credential for later edits. Restarting the service clears it. WinBattery never
-logs it or saves it to preferences. Passwordless systems need no authentication.
-Accepted edits require matching fresh read-back; settings requiring a reboot can
-remain unconfirmed. There is no automatic retry.
+Run `winbattery-app.exe`. The app requests elevation through Windows UAC, stages the service binary into `%ProgramFiles%\WinBattery`, registers the `WinBattery` service as LocalSystem with automatic startup, and starts it. On later launches, it updates the staged service if the binary changed.
 
-Recommendations require setting-specific applicability, rationale and evidence.
-Without those, Settings displays **No verified recommendation**. This build has
-no verified setting recommendations. Current-machine BIOS editability and live
-write/read-back remain unverified; implementation tests do not establish hardware
-support for a particular BIOS setting.
+A second launch activates the existing window instead of opening another one.
 
-## Build
+There is no MSI installer and no auto-update channel. The app's first launch is the installation step.
 
-Requirements:
+### Closing the window
 
-- Rust stable with the MSVC target (`rustup default stable-x86_64-pc-windows-msvc`)
-- Visual Studio Build Tools with the C++ workload and a Windows SDK
-- Windows 10/11
+Settings → General → Closing the window controls what the title-bar close button does:
+
+- **Tray** (default): hides the window and keeps the app running in the notification area.
+- **Exit**: closes the app.
+
+In both cases, the Windows service keeps running and continues enforcing the saved charge policy.
+
+## Settings overview
+
+Settings has four tabs: **General**, **Charging**, **Service**, and **Diagnostics**.
+
+- **General:** interface scale (100%, 125%, 150%, 175%, 200%), close behavior, and a support summary.
+- **Charging:** Battery Limit enable/disable, firmware and BIOS settings, advanced BIOS settings, BIOS authentication, and the last change result. Disabling Battery Limit switches the service to monitoring only, without firmware writes.
+- **Service:** service status, version, diagnostic codes, and firmware details.
+- **Diagnostics:** export a JSON diagnostics bundle, restore firmware auto control, and toggle Windows telemetry (DiagTrack) collection system-wide.
+
+Changes apply when selected or confirmed; there is no global Save button. Controls are disabled when the service is offline or the current status is stale. Settings updates automatically as the service reports new state.
+
+### BIOS settings and authentication
+
+Where the firmware exposes eligible battery-related settings, WinBattery lists the current value and the choices reported by the firmware. Edits require confirmation and a fresh read-back. Settings that require a reboot may remain unconfirmed. There is no automatic retry.
+
+If the BIOS requires a setup password, Settings → Charging → Advanced Settings → Authenticate opens a password prompt. The running service keeps the password only in memory for the current service session. It is not saved to preferences or written to logs, and restarting the service clears it. Passwordless systems need no authentication. This build includes no verified BIOS setting recommendations.
+
+**Restore firmware auto** in Diagnostics asks the service to save Battery Limit as disabled and then request firmware auto control. It requires confirmation. If the firmware step fails after saving, the limit stays off.
+
+## Build from source
+
+### Prerequisites
+
+- Windows 10 or 11.
+- [Git for Windows](https://git-scm.com/download/win).
+- [Rustup](https://rustup.rs/) with the current stable MSVC toolchain, Rustfmt, and Clippy.
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload and a Windows SDK.
+- Internet access for the first build so Cargo can download the crates pinned by `Cargo.lock`.
+
+### Fresh clone
 
 ```powershell
-.\build.ps1             # main build (target\release, no logger); restarts what is stale
-.\build.ps1 -Dev    # development build (target\debug, logger + log console)
-cargo test -p winbattery-core -p winbattery-service
-cargo clippy --workspace --all-targets -- -D warnings
+git clone https://github.com/Cykeek/WinBattery.git
+cd WinBattery
+rustup default stable-x86_64-pc-windows-msvc
+rustup component add rustfmt clippy
+```
+
+### Run checks
+
+Run formatting, Clippy, and tests before building:
+
+```powershell
 cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --locked --all-features
 ```
 
-There are exactly two builds. The development build in `target\debug` carries
-the development logger and is the one to test changes in; the main build in
-`target\release` is the final artifact, made once the changes are confirmed. No
-other build folders are used, and `target\debug` is reused for every test round.
+`cargo build` does not run these checks.
 
-The build embeds a VERSIONINFO resource so a Windows shell shows WinBattery, not
-the executable's file name.
+### Build
 
-## Service
-
-The service runs as LocalSystem because the HP WMI interface is privileged. Launch
-the app to stage, install and start it. CLI installation and console service mode
-are disabled to avoid unsafe image paths and a second firmware writer.
-From an elevated terminal:
+Development build with the development logger:
 
 ```powershell
-.\target\release\winbattery-service.exe --client status
-.\target\release\winbattery-service.exe --uninstall
+cargo build --workspace --locked --features dev-logs
 ```
 
-### Access
+Outputs in `target\debug`:
 
-Because the service writes firmware as LocalSystem, its named pipe is the security
-boundary:
+- `winbattery-app.exe`
+- `winbattery-service.exe`
+- `winbattery-devlog.exe` (development log viewer)
 
-- The pipe DACL grants SYSTEM and the active console session user. If that user
-  cannot be resolved, it falls back to SYSTEM and Administrators. Remote pipe
-  clients are rejected.
-- `C:\ProgramData\WinBattery` is created with a protected DACL: SYSTEM and
-  Administrators full control, Users read-only. Standard users cannot edit the
-  settings the service loads.
-- Users can read, never write, `history.dat`; its key is service-only. A record
-  failing its seal is kept aside before a new chain starts. Unreadable files or
-  missing keys never silently replace existing history.
-- Diagnostics are written to that directory. The client never supplies a path, so
-  a pipe request cannot aim a LocalSystem write at a file of its choosing.
+Release build without the development logger:
 
-## App
+```powershell
+cargo build --release --locked --workspace --no-default-features
+```
+
+Outputs in `target\release`:
+
+- `winbattery-app.exe`
+- `winbattery-service.exe`
+
+Keep the app and service binaries from the same build together. They communicate using IPC protocol 8; mismatched versions disable controls and report a protocol error.
+
+### Build script
+
+The repository also includes `build.ps1`:
+
+```powershell
+.\build.ps1             # release build; runs checks first
+.\build.ps1 -Dev        # debug build with dev-logs; opens the log viewer
+.\build.ps1 -NoTidy -NoRestart
+```
+
+`build.ps1` runs formatting, Clippy, and tests for both default and all-features configurations before building. It can also:
+
+- remove run artifacts and stale binaries;
+- rename locked executables that are still running;
+- request elevation to restart a running app or service;
+- open the development log viewer with `-Dev`.
+
+`-NoTidy -NoRestart` reduces those side effects but still runs the checks and build. If PowerShell blocks local scripts, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+### Launch a local build
 
 ```powershell
 .\target\release\winbattery-app.exe
 ```
 
-- Home shows the live charge, the band in force, the measured charge rate (held,
-  charging or discharging) and the daily history the service recorded.
-- Charge limits: 80–95%; stop and resume are shown as the
-  band actually enforced.
-- Settings shows service state, BIOS features and service-owned enumerated BIOS
-  controls, diagnostics export and the firmware
-  auto-restore action, plus the window's close behaviour.
-- The window uses a DWM Mica backdrop, system light/dark appearance, Fluent
-  surfaces, a custom titlebar and a tray icon drawn at runtime.
-- Keyboard: Tab reaches the controls, Enter and Space activate them, and focus is a
-  visible edge.
+Keep `winbattery-service.exe` in the same folder. The first launch stages and installs the service. To compile without touching an installed service, use the direct `cargo build` commands above.
 
-## Diagnostics
+## Service and data
+
+The service runs as LocalSystem because the firmware interfaces are privileged. From an elevated terminal:
 
 ```powershell
-winbattery-service --probe                 # read state and full BIOS inventory
-winbattery-service --client diagnostics    # JSON through the running service
-winbattery-service --client export         # write a redacted diagnostics bundle
+.\target\release\winbattery-service.exe --client status
+.\target\release\winbattery-service.exe --client diagnostics
+.\target\release\winbattery-service.exe --client export
+.\target\release\winbattery-service.exe --probe
+.\target\release\winbattery-service.exe --uninstall
 ```
 
-The service log is at `C:\ProgramData\WinBattery\service.log`.
+- `--client` commands talk to the running service through its named pipe.
+- `--probe` reads firmware state and the BIOS inventory.
+- `--uninstall` removes the Windows service. Settings, history, and diagnostics under `C:\ProgramData\WinBattery` are left in place.
 
-### Development logs
+### Data locations
 
-While the project is in development, `.\build.ps1 -Dev` builds a
-`dev-logs` variant of both binaries into `target\debug` and opens a console
-viewer (`winbattery-devlog.exe`). The app also opens that viewer on start in
-dev-logs builds. Closing the console exits only the viewer; the app and
-service keep running, and the viewer can be relaunched at any time. The main
-build (`target\release`) has no logger.
+- Staged service: `%ProgramFiles%\WinBattery\winbattery-service.exe`
+- Service settings and history: `%ProgramData%\WinBattery` (`settings.json`, `history.dat`, `history.key`)
+- Service log: `%ProgramData%\WinBattery\service.log`
+- App preferences: `%LOCALAPPDATA%\WinBattery\app.json`
+- Development app log: `%LOCALAPPDATA%\WinBattery\app-dev.log`
+- Development service log: `%ProgramData%\WinBattery\service-dev.log`
 
-Structured one-line JSON events (timestamp, source, level, event, operation,
-duration, outcome, diagnostic code, and allowlisted fields) are appended to:
+The service data folder uses a protected ACL: SYSTEM and Administrators have full control, and standard users have read-only access. Charging history is sealed with a service-only key; a modified or unreadable record is quarantined and reported instead of being shown as trusted history.
 
-- App: `%LOCALAPPDATA%\WinBattery\app-dev.log`
-- Service: `C:\ProgramData\WinBattery\service-dev.log`
+## Diagnostics and logs
 
-Both files rotate at 10 MiB into five generations. Coverage includes app and
-service lifecycles, elevation and staging, pipe requests with raw OS errors
-and timings, sensor reads (power, health, drain and rate state), charging-flow
-changes, settings persistence,
-firmware mutation outcomes, notifications, and panics. Logging is queued on
-a bounded channel so it never blocks enforcement; queue overflows are
-reported as `log.dropped` events. Logs never contain credentials, tokens,
-usernames, or BIOS setting values. Normal builds without `-Dev` keep the
-original plain service log only.
+For diagnostic codes, causes, safe recovery steps, and maintenance rules, see [Troubleshooting codes](ERROR_CODES.md).
 
-The viewer honors `WINBATTERY_APP_LOG` and `WINBATTERY_SERVICE_LOG` path
-overrides. It colors each line by severity when the console supports virtual
-terminal sequences: errors bright red, warnings yellow, info cyan, debug gray.
-The JSONL files themselves stay plain text.
+- **Diagnostics export:** Settings → Diagnostics → Export JSON writes `C:\ProgramData\WinBattery\diagnostics-<timestamp>.json`. It includes status, BIOS inventory with SKU and model partially redacted, conflict events, and provider quirks. Review exported files before sharing; they are not guaranteed to be anonymous.
+- **Service log:** `C:\ProgramData\WinBattery\service.log`.
+- **Development logs:** builds with the `dev-logs` feature write one-line JSON events to the app and service development log paths above. Files rotate at 10 MiB with five generations. The `winbattery-devlog.exe` viewer tails both logs; closing the viewer does not stop the app or service. It honors the `WINBATTERY_APP_LOG` and `WINBATTERY_SERVICE_LOG` path overrides.
 
-## Current scope
+### Troubleshooting cautions
 
-- One verified HP charging profile. Lenovo, Dell and Asus adapters are not implemented.
-- The service enforces a binary inhibit/auto switch plus a software band. It does
-  not set a firmware percentage.
-- Adaptive Battery Extender is detected and monitored. Automatic and Always enforce
-  the selected charge band; Monitor only reports. Choosing Use BIOS persists
-  Monitor only across restarts. Restore persists Monitor only before its explicitly
-  authorized one-shot Auto request; partial completion remains visible.
-- IPC protocol 3 requires matching app/service binaries. CLI `--apply` requests the
-  running LocalSystem service; it never creates a second firmware writer. Read-only
-  console observation does not open the production history store.
-- No MSI or packaged installer: the app's first launch is the install, and
-  `--uninstall` removes the service. There is no auto-update channel.
+- A timeout, lost connection, or missing read-back does not prove a firmware change failed. Wait for the automatic status update and inspect Settings → Last change before retrying.
+- Do not repeatedly press firmware actions after an uncertain result.
+- Unknown outcomes are not success. No automatic rollback follows a partial firmware operation.
+- If the app reports a protocol mismatch, use matching app and service binaries from the same build.
+
+## Architecture
+
+```text
+crates/
+  winbattery-core/     charge band, charging classification, policy, conflict, history, diagnostics, IPC types
+  winbattery-service/  LocalSystem service, HP WMI provider, BIOS inventory, control loop, named pipe, history, SCM host
+  winbattery-app/      GPUI desktop app, Home and Settings, tray, elevation, service staging
+```
+
+The app verifies that the named-pipe server is the LocalSystem service before trusting its status. Firmware mutations pass through one serialized service worker with fresh telemetry, capability, and input checks.
+
+## Contributing
+
+Issues and pull requests are welcome at [github.com/Cykeek/WinBattery](https://github.com/Cykeek/WinBattery).
+
+- For bug reports, include your Windows version, app and service versions, steps to reproduce, expected and actual behavior, any displayed error code, and a diagnostics export if possible. Review the export before sharing it.
+- Keep pull requests focused. Run formatting, Clippy, and tests for default and all-features configurations before opening a PR.
+- Update [ERROR_CODES.md](ERROR_CODES.md) when adding or changing a failure path.
+- Include real hardware evidence for hardware claims, and state which cases remain unverified.
