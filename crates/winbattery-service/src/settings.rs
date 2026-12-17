@@ -35,13 +35,6 @@ pub fn settings_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\WinBattery\settings.json"))
 }
 
-/// Create the data directory with a DACL that only SYSTEM and Administrators
-/// can write.
-///
-/// ProgramData inherits `Users: Write`, which would let any standard user
-/// rewrite the settings the LocalSystem service loads at startup. The directory
-/// is created once with an explicit DACL, and an existing directory is repaired
-/// if it still carries the inherited write grant.
 pub fn ensure_data_dir() -> Result<PathBuf> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -51,23 +44,14 @@ pub fn ensure_data_dir() -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn secure_dir(dir: &Path) -> Result<()> {
-    // SYSTEM and Administrators full control, Users read/execute only. `P`
-    // marks the DACL as protected so ProgramData's inherited entry is dropped.
     apply_sddl(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")
 }
 
-/// The record: `Users` may read it, and nothing but SYSTEM and Administrators
-/// may write it. The history is the owner's data, so it stays inspectable; the
-/// missing write grant is what stops an edit, and the seal catches one made by
-/// an administrator who can grant themselves the write.
 #[cfg(windows)]
 pub(crate) fn secure_record(file: &Path) -> Result<()> {
     apply_sddl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
 }
 
-/// The key: no `Users` entry at all. With the key a standard user could
-/// compute a seal that matches an edited record, so it is never readable by
-/// anyone below Administrator.
 #[cfg(windows)]
 pub(crate) fn secure_key(file: &Path) -> Result<()> {
     apply_sddl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
@@ -100,9 +84,6 @@ fn apply_sddl(file: &Path, sddl: &str) -> Result<()> {
         .context("building directory security descriptor")?;
     }
 
-    // The ACL must be extracted from the descriptor: SetNamedSecurityInfoW
-    // takes a PACL, not a PSECURITY_DESCRIPTOR. Passing the descriptor itself
-    // installs an empty DACL, which denies access to everyone including SYSTEM.
     let mut present = windows::core::BOOL(0);
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut defaulted = windows::core::BOOL(0);
@@ -176,41 +157,9 @@ pub(crate) fn secure_key(_file: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(all(test, windows))]
-mod acl_tests {
-    use super::*;
+#[path = "tests/settings_acl.rs"]
+mod acl_tests;
 
-    /// End to end through the real Win32 call: after `secure_record`, this
-    /// standard user can read the file and cannot write it. The key file is
-    /// not readable at all. An elevated test process is an administrator, and
-    /// the DACL grants administrators full control, so the write is expected to
-    /// succeed and the check says so instead of failing.
-    #[test]
-    fn the_record_is_readable_but_not_writable() {
-        let dir = std::env::temp_dir().join(format!("winbattery-acl-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let record = dir.join("history.dat");
-        let key = dir.join("history.key");
-        std::fs::write(&record, b"sealed record").unwrap();
-        std::fs::write(&key, b"secret key").unwrap();
-        secure_record(&record).unwrap();
-        secure_key(&key).unwrap();
-
-        assert_eq!(std::fs::read(&record).unwrap(), b"sealed record");
-        if std::fs::write(&record, b"edited").is_ok() {
-            eprintln!("elevated test process: administrators may write, as designed");
-        } else {
-            assert_eq!(std::fs::read(&record).unwrap(), b"sealed record");
-        }
-        assert!(std::fs::read(&key).is_err(), "the key stays unreadable");
-
-        // Hand both files back to this user so the temp folder can be removed.
-        let _ = apply_sddl(&record, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)");
-        let _ = apply_sddl(&key, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Load settings without hiding read or parse failures.
 pub fn load_checked() -> std::io::Result<Settings> {
     load_from(&settings_path())
 }
@@ -223,8 +172,7 @@ fn load_from(path: &Path) -> std::io::Result<Settings> {
     };
     let mut settings: Settings = serde_json::from_slice(&bytes)
         .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-    // The band tightened to 80..=95. A file written by an older build must not
-    // stop the worker from starting, so the stored value is clamped on read.
+
     settings.stop = settings.stop.clamp(MIN_STOP, MAX_STOP);
     Ok(settings)
 }
@@ -276,158 +224,5 @@ pub(crate) fn write_atomic(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-
-    fn folder() -> PathBuf {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("winbattery-settings-{}-{n}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn persistence_missing_settings_use_defaults() {
-        let dir = folder();
-        let settings = load_from(&dir.join("settings.json")).unwrap();
-        assert_eq!(settings.stop, Settings::default().stop);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn retired_drain_window_key_is_ignored_on_load_and_omitted_on_save() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        // A file written before the drain interval was retired still loads, and
-        // the dropped key never comes back when the settings are written again.
-        fs::write(&path, br#"{"stop":85,"drain_window_minutes":10}"#).unwrap();
-        let settings = load_from(&path).unwrap();
-        assert_eq!(settings.stop, 85);
-        assert_eq!(
-            serde_json::to_value(settings)
-                .unwrap()
-                .get("drain_window_minutes"),
-            None
-        );
-        save_to(&path, &settings).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.get("drain_window_minutes"), None);
-        assert_eq!(saved.get("stop"), Some(&serde_json::json!(85)));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_invalid_settings_are_an_error_not_defaults() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        fs::write(&path, b"not json").unwrap();
-        assert!(load_from(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"not json");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_unreadable_settings_are_an_error_not_defaults() {
-        let dir = folder();
-        assert!(load_from(&dir).is_err());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_settings_round_trip_preserves_policy_and_clamps_legacy_stop() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        save_to(&path, &Settings::default()).unwrap();
-        save_to(
-            &path,
-            &Settings {
-                stop: MAX_STOP,
-                policy: BiosPolicy::MonitorOnly,
-            },
-        )
-        .unwrap();
-        assert_eq!(load_from(&path).unwrap().stop, MAX_STOP);
-        assert_eq!(load_from(&path).unwrap().policy, BiosPolicy::MonitorOnly);
-        fs::write(&path, br#"{"stop":100,"policy":"automatic"}"#).unwrap();
-        assert_eq!(load_from(&path).unwrap().stop, MAX_STOP);
-        fs::write(&path, br#"{"stop":20}"#).unwrap();
-        assert_eq!(load_from(&path).unwrap().stop, MIN_STOP);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_invalid_settings_do_not_replace_saved_settings() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        save_to(&path, &Settings::default()).unwrap();
-        let before = fs::read(&path).unwrap();
-        assert!(
-            save_to(
-                &path,
-                &Settings {
-                    stop: MAX_STOP + 1,
-                    ..Settings::default()
-                }
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&path).unwrap(), before);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_existing_settings_staging_is_not_overwritten() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        save_to(&path, &Settings::default()).unwrap();
-        let before = fs::read(&path).unwrap();
-        let staged = path.with_extension("json.tmp");
-        fs::write(&staged, b"previous interrupted save").unwrap();
-        assert!(
-            save_to(
-                &path,
-                &Settings {
-                    stop: MAX_STOP,
-                    ..Settings::default()
-                }
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read(staged).unwrap(), b"previous interrupted save");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_failed_security_keeps_the_previous_file_and_removes_staging() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        fs::write(&path, b"previous settings").unwrap();
-
-        let result = write_atomic(&path, b"new settings", Some(|_| anyhow::bail!("denied")));
-
-        assert!(result.is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"previous settings");
-        assert!(!dir.join("settings.json.tmp").exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn persistence_failed_replace_preserves_target_and_removes_own_staging() {
-        let dir = folder();
-        let path = dir.join("settings.json");
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("evidence"), b"keep").unwrap();
-
-        assert!(save_to(&path, &Settings::default()).is_err());
-
-        assert_eq!(fs::read(path.join("evidence")).unwrap(), b"keep");
-        assert!(!dir.join("settings.json.tmp").exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
+#[path = "tests/settings.rs"]
+mod tests;

@@ -1,10 +1,3 @@
-//! A scripted pack that drives the real engine, conflict tracker and detector.
-//!
-//! The service is one loop: read the pack, ask the engine, write the firmware,
-//! read it back, sample the detector. This module rebuilds that loop around a
-//! fake pack, so a whole evening of charging can be replayed in a test with the
-//! real band, the real conflict tracker and the real charging detector deciding.
-
 use winbattery_core::band::ChargeBand;
 use winbattery_core::charge::{ChargeMode, ChargeState};
 use winbattery_core::charging::{ChargeFlow, ChargingDetector, ChargingReport, Confidence, Sample};
@@ -14,9 +7,9 @@ use super::Engine;
 
 const FULL_MWH: i64 = 50_000;
 const TICK_MS: u64 = 5_000;
-/// 1 percent in 30 s, the rate a gaming pack takes on a fast charger.
+
 const CHARGE_MWH: i64 = 83;
-/// 1 percent in 60 s while unplugged.
+
 const DRAIN_MWH: i64 = 42;
 
 #[derive(Clone, Copy)]
@@ -65,12 +58,11 @@ impl Reading {
     }
 }
 
-/// The physical pack: capacity in mWh, the firmware switch, and the adapter.
 struct Pack {
     remaining: i64,
     mode: ChargeMode,
     ac: bool,
-    /// A firmware that reports inhibit while the pack keeps gaining.
+
     lie: bool,
 }
 
@@ -113,7 +105,6 @@ impl Pack {
         }
     }
 
-    /// Capacity moves only while the pack is actually charging or draining.
     fn advance(&mut self) {
         if self.charging() {
             self.remaining = (self.remaining + CHARGE_MWH).min(FULL_MWH);
@@ -123,7 +114,6 @@ impl Pack {
     }
 }
 
-/// The service loop around the pack.
 struct World {
     pack: Pack,
     engine: Engine,
@@ -159,8 +149,7 @@ impl World {
         let decision = self.engine.evaluate(&state, self.ms);
         if let Some(mode) = decision.write {
             self.writes.push((self.ms, mode, reading.percent));
-            // The reference HP reads back what it was told; a firmware that
-            // refuses is the conflict tracker's case, tested there.
+
             self.pack.mode = mode;
             self.detector.reset_trend();
             self.engine.record_write(mode, mode, self.ms);
@@ -177,8 +166,6 @@ impl World {
         }
     }
 
-    /// A request from the window: the service adopts the band, releases a
-    /// held pack when the owner raised the limit above it, and ticks once.
     fn set_limit(&mut self, stop: u8) {
         let previous = self.engine.band().stop;
         let band = ChargeBand::new(stop, 5).unwrap();
@@ -230,8 +217,6 @@ fn an_excursion_to_eighty_five_comes_back_to_eighty_and_stops() {
     assert_eq!(world.report.flow, ChargeFlow::Held);
     assert!(!world.report.contradicted);
 
-    // The owner raises the limit for a short while: 80 sits on the new
-    // resume point, so the firmware is allowed to charge again.
     world.set_limit(85);
     assert_eq!(write_modes(&world), vec![ChargeMode::Auto]);
     assert!(world.report.flow == ChargeFlow::Charging || world.report.flow == ChargeFlow::Held);
@@ -241,8 +226,6 @@ fn an_excursion_to_eighty_five_comes_back_to_eighty_and_stops() {
     assert_eq!(world.report.flow, ChargeFlow::Charging);
     assert!(world.report.confidence == Confidence::High);
 
-    // Back to eighty while the pack is at eighty-three: the stop is written
-    // on the same request, before another tick can add a point.
     world.set_limit(80);
     assert_eq!(world.mode(), ChargeMode::Inhibit);
     assert_eq!(world.writes.last().unwrap().1, ChargeMode::Inhibit);
@@ -262,8 +245,6 @@ fn an_excursion_to_eighty_five_comes_back_to_eighty_and_stops() {
     assert!(world.report.trend_percent_per_hour.unwrap().abs() < 0.5);
     assert!(!world.report.contradicted);
 
-    // Draining below the limit does not release it: the resume point is the
-    // limit minus five, so the hold survives 82 through 76.
     world.drain_to(76, 400);
     assert_eq!(world.percent(), 76);
     assert_eq!(
@@ -273,7 +254,6 @@ fn an_excursion_to_eighty_five_comes_back_to_eighty_and_stops() {
     );
     assert_eq!(world.report.flow, ChargeFlow::Discharging);
 
-    // With the adapter back at 76 the band still holds.
     world.pack.ac = true;
     world.tick();
     assert_eq!(world.mode(), ChargeMode::Inhibit);
@@ -345,8 +325,6 @@ fn raising_the_limit_releases_a_held_pack_in_the_same_request() {
 
 #[test]
 fn raising_the_limit_above_a_held_pack_releases_it() {
-    // The owner's pack sits at 82 with the limit at 80, above the old resume
-    // point of 75. Raising the limit to 85 used to leave it held forever.
     let mut world = World::new(82, 80, ChargeMode::Inhibit);
     world.run(20);
     assert!(world.writes.is_empty());
@@ -361,8 +339,6 @@ fn raising_the_limit_above_a_held_pack_releases_it() {
 
 #[test]
 fn a_replug_above_the_limit_is_cut_off_on_the_first_tick() {
-    // HP drops its own inhibit when the adapter leaves, so the pack comes
-    // back to AC charging with the limit already below it.
     let mut world = World::new(82, 80, ChargeMode::Inhibit);
     world.run(5);
     world.pack.ac = false;
@@ -380,9 +356,6 @@ fn a_replug_above_the_limit_is_cut_off_on_the_first_tick() {
 
 #[test]
 fn a_firmware_that_lies_about_inhibit_is_reasserted_on_a_throttle() {
-    // At the limit, with the switch reading inhibited and the pack gaining.
-    // Two points past it the conflict tracker takes over instead — that
-    // boundary is its own test in conflict.rs.
     let mut world = World::new(80, 80, ChargeMode::Inhibit);
     world.pack.lie = true;
     world.run(1);

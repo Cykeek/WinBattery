@@ -2,26 +2,21 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-/// A gap larger than this means the machine slept or the worker was late.
-/// The trend restarts instead of reading the gap as a rise.
 pub const GAP_MS: u64 = 15_000;
-/// How far back a slope is measured. Percent is quantised, so a short window
-/// cannot separate a real charge from rounding noise.
+
 pub const WINDOW_MS: u64 = 5 * 60 * 1000;
 pub const MIN_SPAN_MS: u64 = 3 * 60 * 1000;
 pub const MIN_POINTS: usize = 6;
 pub const MAX_POINTS: usize = 96;
-/// Percent per hour that counts as a real charge (or discharge).
+
 pub const RISE_PERCENT_PER_HOUR: f32 = 0.8;
 pub const FLAT_PERCENT_PER_HOUR: f32 = 0.5;
-/// Two consecutive evaluations before the trend may overrule the firmware bit.
+
 pub const HYSTERESIS: u8 = 2;
-/// A pack that reads full, reports charging, and is flat is topped up, not
-/// charging. Three flat evaluations are enough to say so.
+
 pub const FULL_PERCENT: u8 = 99;
 pub const FULL_FLAT_SAMPLES: u8 = 3;
 
-/// What the pack is doing, as the service can prove it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChargeFlow {
@@ -40,47 +35,32 @@ pub enum Confidence {
     Low,
 }
 
-/// One reason the service believes what it believes. Ordered strongest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Signal {
     FirmwareCharging,
-    WindowsCharging {
-        code: u16,
-    },
-    CapacityRising {
-        percent_per_hour: f32,
-    },
+    WindowsCharging { code: u16 },
+    CapacityRising { percent_per_hour: f32 },
     FirmwareDischarging,
-    WindowsDischarging {
-        code: u16,
-    },
-    CapacityFalling {
-        percent_per_hour: f32,
-    },
+    WindowsDischarging { code: u16 },
+    CapacityFalling { percent_per_hour: f32 },
     CapacityFlat,
     AdapterPresent,
-    /// The two reporters disagree: Windows says one thing, the firmware bit
-    /// another. Recorded rather than averaged.
-    WindowsDisagrees {
-        code: u16,
-    },
+
+    WindowsDisagrees { code: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChargingReport {
     pub flow: ChargeFlow,
-    /// How sure the report is of the flow it names, not how sure it is that the
-    /// pack is charging: a flat measured trend under a confirmed inhibit is a
-    /// strong "not charging", so it counts as Medium, while a single voice
-    /// (the adapter, or the bit on its own) stays Low.
+
     pub confidence: Confidence,
     pub evidence: Vec<Signal>,
     pub trend_percent_per_hour: Option<f32>,
     pub window_ms: u64,
-    /// The firmware was asked to stop and the pack is charging anyway.
+
     pub contradicted: bool,
-    /// The trend was reset this tick (suspend, mode change, adapter change).
+
     pub trend_gap: bool,
     pub windows_code: Option<u16>,
     pub at_ms: u64,
@@ -102,7 +82,6 @@ impl Default for ChargingReport {
     }
 }
 
-/// Everything one tick knows about the pack.
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
     pub at_ms: u64,
@@ -111,11 +90,11 @@ pub struct Sample {
     pub ac_online: bool,
     pub charging: bool,
     pub discharging: bool,
-    /// Remaining capacity in the unit the battery class reports (mWh or mAh).
+
     pub remaining_mwh: Option<u32>,
     pub full_mwh: Option<u32>,
     pub windows_code: Option<u16>,
-    /// The firmware mode was read back as `inhibit`.
+
     pub inhibit_confirmed: bool,
 }
 
@@ -197,9 +176,6 @@ impl Trend {
     }
 }
 
-/// The one place a flow is decided. Three signals, in order: the firmware bit,
-/// the measured trend, then the adapter. Nothing infers charging from the
-/// adapter alone.
 #[derive(Debug, Default)]
 pub struct ChargingDetector {
     trend: Trend,
@@ -215,8 +191,6 @@ impl ChargingDetector {
         Self::default()
     }
 
-    /// Called after a write or whenever the mode is re-read: a slope measured
-    /// before the prohibit must not be used to accuse the firmware after it.
     pub fn reset_trend(&mut self) {
         self.trend.clear();
         self.rising = 0;
@@ -273,8 +247,7 @@ impl ChargingDetector {
         } else {
             self.flat_at_full = 0;
         }
-        // A full, flat pack that still reports the bit is topped up. Keeping
-        // the bit would let a stuck flag claim a charge that is not happening.
+
         let topped_up = sample.charging && self.flat_at_full >= FULL_FLAT_SAMPLES;
 
         let windows_charging = matches!(sample.windows_code, Some(6..=9));
@@ -365,152 +338,5 @@ fn round1(value: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample(at_ms: u64, percent: u8, ac: bool, charging: bool, remaining: Option<u32>) -> Sample {
-        Sample {
-            at_ms,
-            percent,
-            percent_known: true,
-            ac_online: ac,
-            charging,
-            discharging: false,
-            remaining_mwh: remaining,
-            full_mwh: Some(60_000),
-            windows_code: Some(2),
-            inhibit_confirmed: false,
-        }
-    }
-
-    fn feed_flat(
-        detector: &mut ChargingDetector,
-        samples: u64,
-        percent: u8,
-        charging: bool,
-    ) -> ChargingReport {
-        let mut report = ChargingReport::default();
-        for i in 0..samples {
-            report = detector.sample(&sample(i * 5_000, percent, true, charging, Some(60_000)));
-        }
-        report
-    }
-
-    #[test]
-    fn the_firmware_bit_is_immediate() {
-        let mut detector = ChargingDetector::new();
-        let report = detector.sample(&sample(0, 50, true, true, Some(30_000)));
-        assert_eq!(report.flow, ChargeFlow::Charging);
-        assert_eq!(report.confidence, Confidence::High);
-        assert!(report.evidence.contains(&Signal::FirmwareCharging));
-    }
-
-    #[test]
-    fn a_rising_charge_catches_a_lying_bit() {
-        let mut detector = ChargingDetector::new();
-        let mut report = ChargingReport::default();
-        for i in 0..45 {
-            // 1 mWh every 5 s is 1.2 %/h of a 60 Wh pack.
-            let remaining = 30_000 + i as u32;
-            report = detector.sample(&sample(i * 5_000, 50, true, false, Some(remaining)));
-        }
-        assert_eq!(report.flow, ChargeFlow::Charging);
-        assert_eq!(report.confidence, Confidence::Medium);
-        assert!(
-            report
-                .evidence
-                .iter()
-                .any(|signal| matches!(signal, Signal::CapacityRising { .. }))
-        );
-    }
-
-    #[test]
-    fn a_suspend_gap_is_not_a_rise() {
-        let mut detector = ChargingDetector::new();
-        for i in 0..20 {
-            detector.sample(&sample(i * 5_000, 50, true, false, Some(30_000 + i as u32)));
-        }
-        let report = detector.sample(&sample(20 * 5_000 + 60_000, 50, true, false, Some(30_030)));
-        assert_eq!(report.flow, ChargeFlow::Held);
-        assert!(report.trend_gap);
-        assert!(
-            !report
-                .evidence
-                .iter()
-                .any(|signal| matches!(signal, Signal::CapacityRising { .. }))
-        );
-    }
-
-    #[test]
-    fn a_full_flat_pack_is_topped_up_not_charging() {
-        let mut detector = ChargingDetector::new();
-        let report = feed_flat(&mut detector, 40, 100, true);
-        assert_eq!(report.flow, ChargeFlow::Held);
-        assert!(report.evidence.contains(&Signal::CapacityFlat));
-        assert!(!report.contradicted);
-    }
-
-    #[test]
-    fn adapter_present_and_quiet_is_held() {
-        let mut detector = ChargingDetector::new();
-        let report = feed_flat(&mut detector, 40, 80, false);
-        assert_eq!(report.flow, ChargeFlow::Held);
-        assert!(report.evidence.contains(&Signal::AdapterPresent));
-        // Four minutes of measured flat is a second voice, not a guess.
-        assert_eq!(report.confidence, Confidence::Medium);
-    }
-
-    #[test]
-    fn one_voice_alone_is_low_confidence() {
-        let mut detector = ChargingDetector::new();
-        let report = detector.sample(&sample(0, 80, true, false, Some(48_000)));
-        assert_eq!(report.flow, ChargeFlow::Held);
-        assert_eq!(report.confidence, Confidence::Low);
-    }
-
-    #[test]
-    fn a_charging_report_contradicts_only_a_confirmed_inhibit() {
-        let mut detector = ChargingDetector::new();
-        let mut sample = sample(0, 80, true, true, Some(48_000));
-        sample.inhibit_confirmed = false;
-        assert!(!detector.sample(&sample).contradicted);
-
-        let mut detector = ChargingDetector::new();
-        sample.inhibit_confirmed = true;
-        assert!(detector.sample(&sample).contradicted);
-    }
-
-    #[test]
-    fn a_mode_change_drops_the_stale_rise() {
-        let mut detector = ChargingDetector::new();
-        for i in 0..45 {
-            detector.sample(&sample(i * 5_000, 50, true, false, Some(30_000 + i as u32)));
-        }
-        let mut held = sample(45 * 5_000, 50, true, false, Some(30_045));
-        held.inhibit_confirmed = true;
-        let report = detector.sample(&held);
-        assert_eq!(report.flow, ChargeFlow::Held);
-        assert!(report.trend_gap);
-        assert!(
-            !report
-                .evidence
-                .iter()
-                .any(|signal| matches!(signal, Signal::CapacityRising { .. }))
-        );
-    }
-
-    #[test]
-    fn no_battery_reports_unknown_not_zero() {
-        let mut detector = ChargingDetector::new();
-        let mut sample = Sample {
-            percent_known: false,
-            percent: 0,
-            remaining_mwh: None,
-            ..sample(0, 0, false, false, None)
-        };
-        sample.ac_online = false;
-        let report = detector.sample(&sample);
-        assert_eq!(report.flow, ChargeFlow::Unknown);
-        assert!(report.trend_percent_per_hour.is_none());
-    }
-}
+#[path = "tests/charging.rs"]
+mod tests;

@@ -77,7 +77,7 @@ pub enum Request {
         expected_current: String,
         value: String,
     },
-    /// The service chooses the destination; the client never supplies a path.
+
     ExportDiagnostics,
 }
 
@@ -134,25 +134,22 @@ pub struct StatusSnapshot {
     pub inventory_error: Option<String>,
     #[serde(default)]
     pub provider_error: Option<String>,
-    /// What the service can prove about charging, separate from what the
-    /// firmware was asked to do.
+
     #[serde(default)]
     pub charging: ChargingReport,
-    /// The measured rate over the last quarter of an hour, one point per step.
+
     #[serde(default)]
     pub rate: RateSeries,
-    /// One row per local day ending today, oldest first. A row with zero
-    /// samples is a day the service did not record, not a day at zero.
+
     #[serde(default)]
     pub history: Vec<DayBucket>,
-    /// What the service can vouch for about its own daily record.
+
     #[serde(default)]
     pub record: RecordStatus,
-    /// Optional pack-health evidence with its own sampling time and freshness bound.
+
     #[serde(default)]
     pub health: Option<HealthTelemetry>,
-    /// Estimated top apps by battery usage: measured CPU time attributed
-    /// against measured discharge. Always an estimate, never measured energy.
+
     #[serde(default)]
     pub app_usage: AppUsage,
     #[serde(default)]
@@ -188,40 +185,10 @@ impl TelemetryCollection {
 }
 
 #[cfg(test)]
-mod telemetry_tests {
-    use super::*;
-
-    #[test]
-    fn telemetry_requires_fresh_complete_readback_not_just_startup_or_runtime() {
-        let mut state = TelemetryCollection {
-            runtime: Some("Running".into()),
-            startup: Some("Automatic".into()),
-            measured_at_ms: 100,
-            error: None,
-        };
-        assert!(state.matches(true, 100));
-        assert!(!state.matches(false, 100));
-        for runtime in ["Stopped", "Starting", "Stopping", "Paused", "Unknown"] {
-            state.runtime = Some(runtime.into());
-            assert!(!state.matches(true, 100));
-        }
-        state.runtime = Some("Stopped".into());
-        state.startup = Some("Disabled".into());
-        assert!(state.matches(false, 100));
-        assert!(!state.current(99));
-        assert!(!state.current(15_101));
-        state.error = Some("access denied".into());
-        assert!(!state.current(100));
-        state.error = None;
-        state.runtime = None;
-        assert!(!state.current(100));
-        let legacy: TelemetryCollection = Default::default();
-        assert!(!legacy.current(0));
-    }
-}
+#[path = "tests/ipc_telemetry.rs"]
+mod telemetry_tests;
 
 impl StatusSnapshot {
-    /// Active diagnostics derived from typed service evidence, never message text.
     pub fn diagnostic_codes(&self, now_ms: u64) -> Vec<DiagnosticCode> {
         use crate::conflict::DegradedReason;
         let mut codes = Vec::new();
@@ -254,7 +221,6 @@ impl StatusSnapshot {
         codes
     }
 
-    /// Whether error-free battery evidence is present and at most fifteen seconds old.
     pub fn reading_is_current(&self, now_ms: u64) -> bool {
         self.last_error.is_none()
             && self
@@ -291,14 +257,13 @@ pub struct MutationOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordState {
-    /// No record file yet: the service has not saved an hour of data.
     #[default]
     Absent,
-    /// The bytes match the seal the service wrote.
+
     Sealed,
-    /// The bytes and the seal disagree: the record was edited after it was written.
+
     Modified,
-    /// A file exists but its seal cannot be read.
+
     Unreadable,
 }
 
@@ -307,8 +272,7 @@ pub struct RecordStatus {
     pub state: RecordState,
     pub seq: u64,
     pub saved_at_ms: u64,
-    /// When an earlier record failed its seal. Carried inside the record, so a
-    /// tampered day is remembered after the service recovers from it.
+
     #[serde(default)]
     pub incident_at_ms: u64,
 }
@@ -329,28 +293,5 @@ pub struct DiagnosticsSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bios_password_is_redacted_and_validated() {
-        let password = BiosPassword::new("hunter2".into());
-        assert_eq!(format!("{password:?}"), "[redacted]");
-        assert!(password.valid());
-        assert!(!BiosPassword::new(String::new()).valid());
-        assert!(!BiosPassword::new("a\nb".into()).valid());
-        assert!(!BiosPassword::new("x".repeat(1025)).valid());
-    }
-
-    #[test]
-    fn authenticate_request_serializes_password_but_never_logs_it() {
-        let request = Request::AuthenticateBios {
-            password: BiosPassword::new("hunter2".into()),
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("authenticate_bios"));
-        let back: Request = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, Request::AuthenticateBios { .. }));
-        assert!(!format!("{request:?}").contains("hunter2"));
-    }
-}
+#[path = "tests/ipc.rs"]
+mod tests;

@@ -1,7 +1,3 @@
-//! Shell notification icon. The icon owns a hidden window and its own message
-//! loop on a worker thread, so it answers the shell whether or not the GPUI
-//! window is visible.
-
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
@@ -24,26 +20,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 const TRAY_CALLBACK: u32 = WM_APP + 1;
-/// The menu's chosen command, posted back so the menu and a script share one
-/// path: the script can exercise Open and Exit without synthesising a click.
+
 const TRAY_COMMAND: u32 = WM_APP + 2;
-/// Menu command ids; any value is fine as long as the menu and the handler agree.
+
 const CMD_OPEN: usize = 1;
 const CMD_EXIT: usize = 2;
-/// Posted by a second launch: the window that owns the mutex comes forward.
+
 const CMD_ACTIVATE: usize = 3;
-/// The message Explorer broadcasts after it restarts; the icon must be re-added.
+
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// The app window, so the icon can show it again from its own thread.
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-/// The icon's hidden window, so Exit can remove the icon before the process ends.
+
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-/// The owner's choice: closing the title bar hides the window instead of quitting.
+
 static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
-/// Set only by the tray's Exit command, which must be allowed to close.
+
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
-/// The OS accent, so the icon matches the window instead of the shell default.
+
 static ACCENT: AtomicU32 = AtomicU32::new(0x0067C0FF);
 
 pub fn set_main_window(hwnd: isize) {
@@ -54,7 +48,6 @@ pub fn set_keep_running(keep: bool) {
     KEEP_RUNNING.store(keep, Ordering::SeqCst);
 }
 
-/// True when the title bar may close the window; false means hide it instead.
 pub fn close_hides_window() -> bool {
     !FORCE_QUIT.load(Ordering::SeqCst) && KEEP_RUNNING.load(Ordering::SeqCst)
 }
@@ -79,8 +72,6 @@ unsafe fn show_main() {
     }
 }
 
-/// Bring the running window forward. A second launch cannot open a window of its
-/// own, so it hands the click to the process that already owns one.
 pub fn activate_existing() {
     unsafe {
         for _ in 0..30 {
@@ -93,7 +84,6 @@ pub fn activate_existing() {
     }
 }
 
-/// Start the icon thread once per process.
 pub fn start(accent: u32) {
     ACCENT.store(accent, Ordering::SeqCst);
     static STARTED: Once = Once::new();
@@ -115,7 +105,7 @@ unsafe fn run() {
             lpszClassName: w!("WinBatteryTray"),
             ..Default::default()
         };
-        // A second call fails harmlessly; the first window owns the class.
+
         let _ = RegisterClassW(&class);
 
         let Ok(window) = CreateWindowExW(
@@ -135,8 +125,7 @@ unsafe fn run() {
             return;
         };
         TRAY_HWND.store(window.0 as isize, Ordering::SeqCst);
-        // Explorer sends this to every top-level window after a restart; without
-        // it the icon is gone until the app restarts.
+
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::SeqCst,
@@ -161,8 +150,7 @@ unsafe fn run() {
 unsafe fn add_icon(window: HWND) -> bool {
     unsafe {
         let accent = ACCENT.load(Ordering::SeqCst);
-        // Fall back to the generic mark rather than ship a tray entry with no
-        // icon at all, which the shell draws as a blank square.
+
         let icon = tray_icon::icon(accent)
             .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
         let mut data = NOTIFYICONDATAW {
@@ -181,15 +169,12 @@ unsafe fn add_icon(window: HWND) -> bool {
         let length = tip.len().min(data.szTip.len());
         data.szTip[..length].copy_from_slice(&tip[..length]);
         let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
-        // Police every add, not only the first: a rejected re-add after an
-        // Explorer restart looks exactly like a working icon in the tray.
+
         probe(window, added);
         added
     }
 }
 
-/// Verification seam: append one line to the path in BG_TRAY_PROBE, so a test
-/// can see what the tray thread received without a debugger attached.
 fn note(text: &str) {
     if let Ok(path) = std::env::var("BG_TRAY_PROBE") {
         use std::io::Write;
@@ -203,8 +188,6 @@ fn note(text: &str) {
     }
 }
 
-/// Verification seam: ask the shell where it put the icon, so a test can prove
-/// registration without a screenshot of the notification area.
 unsafe fn probe(window: HWND, added: bool) {
     let Ok(path) = std::env::var("BG_TRAY_PROBE") else {
         return;
@@ -330,8 +313,6 @@ unsafe fn open_menu(owner: HWND) {
     }
 }
 
-/// Remove the icon first: a process that dies with the icon registered leaves a
-/// ghost in the notification area until the shell notices.
 pub fn exit() {
     unsafe { quit() }
 }

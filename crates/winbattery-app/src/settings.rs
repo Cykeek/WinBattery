@@ -106,9 +106,6 @@ impl WinBattery {
         cx.notify();
     }
 
-    /// The authentication decision, drawn over the page while the row's
-    /// Authenticate button is open. Underlying controls stay visible but the
-    /// layer owns the pointer, so nothing behind it can be pressed.
     pub(super) fn bios_auth_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         if !self.bios_auth_open {
             return div();
@@ -122,8 +119,7 @@ impl WinBattery {
         let label = bios_auth_label(state);
         let (fill, ink) = match state {
             BiosAuthState::Busy | BiosAuthState::Success => (p.accent, p.accent_text),
-            // p.danger is the readable red for text, not a fill: white on it
-            // is about 2:1. The solid danger fill keeps the label legible.
+
             BiosAuthState::Rejected => (tokens::STATE_DANGER, 0xFFFFFFFF),
             BiosAuthState::Unconfirmed => (p.surface_hover, p.muted),
             BiosAuthState::Idle if ready => (p.accent, p.accent_text),
@@ -290,7 +286,6 @@ impl WinBattery {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        // The scroll pane already supplies one gutter on each side.
         let inset = if m.stacked { 0.0 } else { GUTTER - m.gutter };
         let width = m.content - inset * 2.0;
         let controls =
@@ -361,8 +356,6 @@ impl WinBattery {
 }
 
 impl Settings<'_> {
-    // GPUI moves focus without revealing nested controls in the scroll pane.
-    // Measure after layout, including after a scale change. Never intercept wheel scrolling.
     fn focusable(&self, button: Stateful<Div>) -> Stateful<Div> {
         self.focusable_at(button, next_tab())
     }
@@ -1497,7 +1490,6 @@ fn windows_word(code: Option<u16>) -> &'static str {
     }
 }
 
-/// The one line that explains a contradiction: which signal still says charge.
 fn contradiction_line(report: &ChargingReport) -> String {
     let detail = report
         .evidence
@@ -1514,8 +1506,6 @@ fn contradiction_line(report: &ChargingReport) -> String {
     format!("Held, but {detail}")
 }
 
-/// The overlay button is the only progress report for authentication, so each
-/// attempt state must keep its own wording.
 fn bios_auth_label(state: BiosAuthState) -> &'static str {
     match state {
         BiosAuthState::Idle => "Authenticate",
@@ -1527,55 +1517,5 @@ fn bios_auth_label(state: BiosAuthState) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bios_auth_button_names_every_attempt_state() {
-        for (state, label) in [
-            (BiosAuthState::Idle, "Authenticate"),
-            (BiosAuthState::Busy, "Authenticating…"),
-            (BiosAuthState::Success, "Authenticated"),
-            (BiosAuthState::Rejected, "Authentication failed"),
-            (BiosAuthState::Unconfirmed, "Unable to verify"),
-        ] {
-            assert_eq!(bios_auth_label(state), label);
-        }
-    }
-
-    #[test]
-    fn bios_choices_keep_the_exact_firmware_spelling_and_order_off_first() {
-        let mut control = BiosControl {
-            id: "care".into(),
-            name: "Care".into(),
-            current: "ON".into(),
-            possible: vec!["ON".into(), "Off".into()],
-            blocked_reason: None,
-            recommendation: None,
-        };
-        assert_eq!(binary_choices(&control), Some(["Off", "ON"]));
-        control.possible.push("Auto".into());
-        assert_eq!(binary_choices(&control), None);
-        control.possible.remove(0);
-        assert_eq!(binary_choices(&control), None);
-    }
-
-    #[test]
-    fn adapter_presence_does_not_prove_windows_charging_state() {
-        assert_eq!(windows_word(None), "No reading");
-        assert_eq!(windows_word(Some(2)), "AC connected");
-    }
-
-    #[test]
-    fn zero_trend_needs_a_real_unbroken_window() {
-        let mut report = ChargingReport {
-            trend_percent_per_hour: Some(0.0),
-            ..Default::default()
-        };
-        assert_eq!(trend_reading(&report), None);
-        report.window_ms = 180_000;
-        assert_eq!(trend_reading(&report), Some((0.0, 180)));
-        report.trend_gap = true;
-        assert_eq!(trend_reading(&report), None);
-    }
-}
+#[path = "tests/settings.rs"]
+mod tests;

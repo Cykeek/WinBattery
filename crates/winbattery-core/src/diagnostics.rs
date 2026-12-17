@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use crate::bios::BiosInventory;
 use crate::ipc::{ConflictEventRecord, DiagnosticsSnapshot, StatusSnapshot};
 
-/// Redact the tail of an identifier while keeping enough to correlate logs.
 pub fn redact_identifier(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -20,7 +19,6 @@ pub fn redact_identifier(value: &str) -> String {
     format!("***{tail}")
 }
 
-/// Build a diagnostics bundle with identity fields redacted.
 pub fn redacted_bundle(
     status: StatusSnapshot,
     inventory: Option<BiosInventory>,
@@ -40,7 +38,6 @@ pub fn redacted_bundle(
     }
 }
 
-/// A small, stable envelope for writing diagnostics to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsExport {
     pub app: String,

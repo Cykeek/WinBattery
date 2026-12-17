@@ -1,19 +1,3 @@
-# Two builds, two folders, never a third:
-#   target\debug\    the development build -- .\build.ps1 -Dev, logger on.
-#   target\release\  the main build -- .\build.ps1, no logger, final artifact.
-# The debug build is where every change is tested; the main build is made only
-# after the changes are confirmed. Each build tidies its own folder and keeps
-# the running programs on the fresh binaries: the two binaries stay, anything an
-# earlier build left beside them goes, and a binary the window or the service
-# still runs is renamed aside so cargo can write the new one. The programs are
-# then restarted from the fresh paths (one elevation prompt, only when changed).
-#
-#   .\build.ps1                 # main build, tidy, restart what is stale
-#   .\build.ps1 -NoRestart      # build and tidy, leave the running programs
-#   .\build.ps1 -NoTidy         # plain build, leave everything alone
-#   .\build.ps1 -Dev        # debug build with the logger; opens its console
-#   .\build.ps1 -Swap ...       # the elevated half, called by this script
-
 [CmdletBinding()]
 param([switch]$NoTidy, [switch]$NoRestart, [switch]$Dev, [switch]$Swap, [switch]$SwapApp, [switch]$SwapService, [string]$Root, [string]$Profile = 'release')
 
@@ -25,13 +9,8 @@ if ($Swap) {
         Get-Process winbattery-app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 700
     }
-    # The dev log console holds its own image open. It is a viewer, not part of
-    # the product's service path, so stopping it never touches app or service;
-    # it only releases the file a fresh build must replace.
     Get-Process winbattery-devlog -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
-    # Stop the service before the sweep: its image is the one a previous build
-    # renamed aside, and a running process keeps that copy undeletable.
     $service = Get-Service WinBattery -ErrorAction SilentlyContinue
     $wasRunning = $service -and $service.Status -eq 'Running'
     if ($SwapService -and $wasRunning) {
@@ -44,7 +23,6 @@ if ($Swap) {
     Get-ChildItem $release -Filter 'bg-*.exe' -File -ErrorAction SilentlyContinue |
         Where-Object { @('winbattery-app.exe', 'winbattery-service.exe') -notcontains $_.Name } |
         Remove-Item -Force -ErrorAction SilentlyContinue
-    # Stale viewer copies are never running once the viewer is stopped above.
     Get-ChildItem $release -Filter 'winbattery-devlog.stale-*.exe' -File -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
     if ($SwapService -and $wasRunning) {
@@ -60,13 +38,9 @@ if ($Swap) {
 
 $root = $PSCommandPath | Split-Path -Parent
 Set-Location $root
-# The development build is the debug profile with the logger; the main build is
-# the release profile without it. Both live under the one target\ folder.
 $buildProfile = if ($Dev) { 'debug' } else { 'release' }
 $release = Join-Path $root ('target\' + $buildProfile)
 $keep = @('winbattery-app.exe', 'winbattery-service.exe')
-# Every image cargo must rewrite; the viewer is not restarted with the product,
-# but it still has to be moved aside when a running console holds it open.
 $replaceable = @('winbattery-app.exe', 'winbattery-service.exe', 'winbattery-devlog.exe')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
@@ -92,8 +66,6 @@ function Test-Locked($path) {
     }
 }
 
-# The log viewer belongs to the development build only. Its old copies in the
-# main folder are left over from the days when both builds shared one folder.
 function Clear-DevOnlyViewer {
     if ($Dev) { return }
     $gone = @()
@@ -114,8 +86,6 @@ function Clear-StaleBinaries($when) {
     if (-not (Test-Path $release)) { return }
     $gone = @()
     $busy = @()
-    # bg-*.exe were the old names; *.stale-*.exe are the images renamed aside by
-    # an earlier swap. Both are dead once no process runs them.
     @(Get-ChildItem $release -File -ErrorAction SilentlyContinue |
         Where-Object { $keep -notcontains $_.Name -and ($_.Name -like 'bg-*.exe' -or $_.Name -like '*.stale-*.exe') }) |
         ForEach-Object {
@@ -163,18 +133,43 @@ if (-not $NoTidy) {
 $before = @{}
 foreach ($name in $keep) { $before[$name] = Get-Hash (Join-Path $release $name) }
 
+function Invoke-CargoStep([string[]]$arguments) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $text = (& cargo @arguments 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    return @{ Code = $code; Text = $text }
+}
+
+function Invoke-Gates {
+    foreach ($arguments in @(
+        @('fmt', '--all', '--check'),
+        @('clippy', '--workspace', '--locked', '--all-targets', '--', '-D', 'warnings'),
+        @('clippy', '--workspace', '--locked', '--all-targets', '--all-features', '--', '-D', 'warnings'),
+        @('test', '--workspace', '--locked'),
+        @('test', '--workspace', '--locked', '--all-features')
+    )) {
+        $result = Invoke-CargoStep $arguments
+        if ($result.Code -ne 0) {
+            ($result.Text -split "`r?`n" | Select-Object -Last 30) | ForEach-Object { Write-Host $_ }
+            return $result.Code
+        }
+    }
+    return 0
+}
+
+$gateCode = Invoke-Gates
+if ($gateCode -ne 0) { exit $gateCode }
+
 function Invoke-Build {
-    $stdout = Join-Path $env:TEMP 'bg-build.out'
-    $stderr = Join-Path $env:TEMP 'bg-build.err'
-    $buildArgs = @('build')
+    $buildArgs = @('build', '--locked')
     if ($Dev) {
         $buildArgs += @('-p', 'winbattery-app', '-p', 'winbattery-service', '--features', 'winbattery-app/dev-logs,winbattery-service/dev-logs')
     } else {
         $buildArgs += '--release'
     }
-    $run = Start-Process cargo -ArgumentList $buildArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $text = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) + (Get-Content $stderr -Raw -ErrorAction SilentlyContinue)
-    return @{ Code = $run.ExitCode; Text = $text }
+    return Invoke-CargoStep $buildArgs
 }
 
 $attempt = Invoke-Build
@@ -210,8 +205,6 @@ if (-not $NoTidy) {
 $changed = @{}
 foreach ($name in $keep) { $changed[$name] = (Get-Hash (Join-Path $release $name)) -ne $before[$name] }
 $appCopies = @(Get-ChildItem $release -Filter 'winbattery-app.*.exe' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'winbattery-app.exe' })
-# A stale copy is the fingerprint of an interrupted swap: the running program
-# holds the renamed image, so the hashes match and nothing would restart it.
 $staleService = @(Get-ChildItem $release -Filter 'winbattery-service.stale-*.exe' -File -ErrorAction SilentlyContinue).Count -gt 0
 if ($staleService) { Write-Host 'a previous swap was left pending: the service runs a renamed image' }
 $restartApp = ($changed['winbattery-app.exe'] -or ($appCopies.Count -gt 0)) -and (Get-Process winbattery-app -ErrorAction SilentlyContinue)

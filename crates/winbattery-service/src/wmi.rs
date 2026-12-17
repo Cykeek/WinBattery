@@ -1,9 +1,3 @@
-//! Minimal raw WMI helper.
-//!
-//! The `wmi` crate cannot pass embedded objects or byte arrays as method
-//! inputs, and HP's BIOS interface needs both. This module talks to
-//! `IWbemServices` directly and keeps the unsafe surface in one place.
-
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -61,7 +55,6 @@ impl ComGuard {
         if hr.is_ok() {
             Ok(Self { initialized: true })
         } else if hr.0 == RPC_E_CHANGED_MODE {
-            // Another apartment already owns this thread; use it as-is.
             Ok(Self { initialized: false })
         } else {
             Err(WmiError::Com(windows::core::Error::from_hresult(hr)))
@@ -392,7 +385,7 @@ impl WmiObject {
         let mut variant = VARIANT::default();
         unsafe {
             let inner = &mut *variant.Anonymous.Anonymous;
-            // WMI's CIM_UINT32 is carried in a VT_I4 variant.
+
             inner.vt = VT_I4;
             inner.Anonymous.lVal = value as i32;
             let put = self.inner.Put(&BSTR::from(name), 0, &variant, 0);
@@ -477,36 +470,5 @@ fn array_length(lower: i32, upper: i32) -> Result<usize, WmiError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn query_deadline_is_shared_and_exhausted_budget_never_becomes_a_wait() {
-        let now = std::time::Instant::now();
-        let deadline = now + std::time::Duration::from_millis(200);
-        assert_eq!(query_remaining_ms(deadline, now).unwrap(), 200);
-        assert_eq!(
-            query_remaining_ms(deadline, now + std::time::Duration::from_millis(150)).unwrap(),
-            50
-        );
-        for at in [deadline, deadline + std::time::Duration::from_secs(1)] {
-            assert!(matches!(
-                query_remaining_ms(deadline, at),
-                Err(WmiError::Limit)
-            ));
-        }
-        assert!(matches!(
-            query_remaining_ms(deadline, deadline - std::time::Duration::from_micros(500)),
-            Err(WmiError::Limit)
-        ));
-    }
-
-    #[test]
-    fn firmware_array_bounds_cannot_overflow_or_exceed_budget() {
-        assert_eq!(array_length(0, 3).unwrap(), 4);
-        assert_eq!(array_length(0, -1).unwrap(), 0);
-        assert!(array_length(i32::MIN, i32::MAX).is_err());
-        assert!(array_length(0, 4096).is_err());
-        assert!(array_length(2, 0).is_err());
-    }
-}
+#[path = "tests/wmi.rs"]
+mod tests;

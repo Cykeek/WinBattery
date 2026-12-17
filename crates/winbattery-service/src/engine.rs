@@ -1,8 +1,3 @@
-//! Enforcement decisions, independent of the firmware provider.
-//!
-//! The service gathers telemetry, asks the engine what to do, then performs
-//! the write and feeds the read-back back into the engine.
-
 use winbattery_core::band::{BandDecision, ChargeBand};
 use winbattery_core::bios::BiosFeature;
 use winbattery_core::charge::{ChargeMode, ChargeState};
@@ -13,15 +8,11 @@ use winbattery_core::policy::{BiosPolicy, EffectiveMode, effective_mode};
 pub struct EngineDecision {
     pub effective: EffectiveMode,
     pub write: Option<ChargeMode>,
-    /// Set once when the tracker latches into `Degraded`; the caller should
-    /// write `Auto` and stop enforcing.
+
     pub fail_open: bool,
     pub transition: Option<ConflictTransition>,
 }
 
-/// How often a pack that is still gaining at the limit is re-told to stop.
-/// Writing inhibit again is harmless; doing it every tick would flood the
-/// firmware log and the conflict tracker.
 pub const REASSERT_INTERVAL_MS: u64 = 30_000;
 
 pub struct Engine {
@@ -112,7 +103,7 @@ impl Engine {
 
         let write = match self.band.decide(state) {
             BandDecision::Inhibit if state.mode != ChargeMode::Inhibit => Some(ChargeMode::Inhibit),
-            // The switch reads inhibited while the pack is still gaining.
+
             BandDecision::Inhibit => {
                 let due = self
                     .last_reassert_ms
@@ -147,108 +138,9 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use winbattery_core::bios::BiosFeatureKind;
-
-    fn feature(enabled: bool) -> BiosFeature {
-        BiosFeature {
-            id: "adaptive-battery-extender".to_string(),
-            name: "Adaptive Battery Extender".to_string(),
-            kind: BiosFeatureKind::ChargeLimit,
-            current: if enabled { "Enable" } else { "Disable" }.to_string(),
-            possible: vec!["Disable".into(), "Enable".into()],
-            enabled,
-            enabled_known: true,
-            status: None,
-            read_only: false,
-        }
-    }
-
-    fn state(mode: ChargeMode, percent: u8, ac: bool) -> ChargeState {
-        ChargeState {
-            mode,
-            percent,
-            percent_known: true,
-            ac_online: ac,
-            charging: ac && mode == ChargeMode::Auto && percent < 100,
-            discharging: false,
-            charge_rate_mw: None,
-            remaining_seconds: None,
-            remaining_mwh: None,
-            full_charge_mwh: None,
-            windows_code: None,
-            bios: None,
-            read_at_ms: 0,
-        }
-    }
-
-    fn engine(policy: BiosPolicy, enabled: bool) -> Engine {
-        let band = ChargeBand::new(80, 5).unwrap();
-        let mut engine = Engine::new(band, policy);
-        engine.set_features(vec![feature(enabled)]);
-        engine
-    }
-
-    #[test]
-    fn automatic_writes_inhibit_even_when_the_bios_feature_is_enabled() {
-        let mut engine = engine(BiosPolicy::Automatic, true);
-        let decision = engine.evaluate(&state(ChargeMode::Auto, 85, true), 0);
-        assert_eq!(decision.effective, EffectiveMode::Enforce);
-        assert_eq!(decision.write, Some(ChargeMode::Inhibit));
-    }
-
-    #[test]
-    fn a_full_battery_at_an_eighty_limit_asks_for_inhibit() {
-        let mut engine = engine(BiosPolicy::Automatic, true);
-        let decision = engine.evaluate(&state(ChargeMode::Auto, 100, true), 0);
-        assert_eq!(decision.write, Some(ChargeMode::Inhibit));
-    }
-
-    #[test]
-    fn automatic_inhibits_when_bios_feature_is_disabled() {
-        let mut engine = engine(BiosPolicy::Automatic, false);
-        let decision = engine.evaluate(&state(ChargeMode::Auto, 85, true), 0);
-        assert_eq!(decision.effective, EffectiveMode::Enforce);
-        assert_eq!(decision.write, Some(ChargeMode::Inhibit));
-    }
-
-    #[test]
-    fn always_enforces_despite_bios_feature() {
-        let mut engine = engine(BiosPolicy::Always, true);
-        let decision = engine.evaluate(&state(ChargeMode::Auto, 85, true), 0);
-        assert_eq!(decision.effective, EffectiveMode::Enforce);
-        assert_eq!(decision.write, Some(ChargeMode::Inhibit));
-    }
-
-    #[test]
-    fn resumes_at_the_lower_threshold() {
-        let mut engine = engine(BiosPolicy::Always, false);
-        assert_eq!(
-            engine
-                .evaluate(&state(ChargeMode::Inhibit, 76, true), 0)
-                .write,
-            None
-        );
-        assert_eq!(
-            engine
-                .evaluate(&state(ChargeMode::Inhibit, 75, true), 0)
-                .write,
-            Some(ChargeMode::Auto)
-        );
-    }
-
-    #[test]
-    fn does_nothing_when_ac_is_offline() {
-        let mut engine = engine(BiosPolicy::Always, false);
-        assert_eq!(
-            engine
-                .evaluate(&state(ChargeMode::Auto, 95, false), 0)
-                .write,
-            None
-        );
-    }
-}
+#[path = "tests/engine.rs"]
+mod tests;
 
 #[cfg(test)]
+#[path = "tests/limit_cycle.rs"]
 mod limit_cycle;

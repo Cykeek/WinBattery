@@ -1,15 +1,15 @@
-// Embed a VERSIONINFO block so the executables carry the product name. Windows
-// shells — Task Manager, Explorer's Properties, the service list — read this
-// resource; without it they fall back to the file name.
-//
-// No crates and no new tools: the Windows SDK's rc.exe, which every MSVC build
-// already depends on, compiles the .rc written here. When rc.exe cannot be
-// found the build continues without the resource and says so.
+
+
+
+
+
+
+
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Embed `WinBattery` metadata into the binary this build script belongs to.
+
 pub fn embed(product: &str, file_name: &str, description: &str, internal: &str, company: &str) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")

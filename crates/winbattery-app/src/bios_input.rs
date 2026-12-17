@@ -5,8 +5,6 @@ use winbattery_core::ipc::BiosPassword;
 
 use crate::{BiosAuthState, Page, SettingsTab, WinBattery};
 
-// Windows supplies committed characters (including Space and IME results) separately
-// from keydown. Never return password text to surrounding-text queries.
 impl EntityInputHandler for WinBattery {
     fn text_for_range(
         &mut self,
@@ -71,7 +69,6 @@ impl EntityInputHandler for WinBattery {
         cx.notify();
     }
 
-    // Composition previews are transient. Only accept the final commit above.
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<Range<usize>>,

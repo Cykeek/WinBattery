@@ -10,7 +10,7 @@ pub struct Capabilities {
     pub provider: String,
     pub supports_inhibit: bool,
     pub supports_auto: bool,
-    /// True when the provider has observed that writes only work on AC.
+
     pub requires_ac: bool,
     pub quirks: Vec<String>,
 }
@@ -30,16 +30,14 @@ pub struct ChargeSupport {
     pub reported_at_ms: u64,
 }
 
-/// The firmware boundary. Implementations are not required to be `Send`:
-/// COM objects must stay on the thread that created them.
 pub trait ChargeControl {
     fn probe(&mut self) -> Result<Capabilities, ProviderError>;
     fn read(&mut self) -> Result<ChargeState, ProviderError>;
-    /// Read optional health evidence without changing charge-control availability or errors.
+
     fn read_health(&mut self) -> Option<HealthTelemetry> {
         None
     }
-    /// Submit a mode; the serialized service independently verifies read-back.
+
     fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError>;
     fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError>;
     fn authenticate_bios(

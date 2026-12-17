@@ -47,9 +47,6 @@ pub fn request_scale(hwnd: HWND, scale: UiScale) -> windows::core::Result<()> {
     }
 }
 
-/// The startup client size in physical pixels for the 980 x 560 design.
-/// The design size is in app units, so it is multiplied by the applied
-/// interface scale; a smaller monitor work area clamps the result.
 fn startup_client_size(percent: usize, work: Option<(i32, i32)>) -> (i32, i32) {
     let factor = percent as f32 / 100.0;
     let width = (980.0 * factor).round() as i32;
@@ -146,10 +143,6 @@ unsafe extern "system" fn window_proc(
                 if message == APPLY_SCALE && lparam.0 == 1 {
                     let mut client = RECT::default();
                     if GetClientRect(hwnd, &mut client).is_ok() {
-                        // 980 x 560 is the design size in app units, not
-                        // physical pixels. Sizing the client to 980 x 560
-                        // physical lost a quarter of it at 125% and forced
-                        // Home into its stacked fallback on every launch.
                         let frame_width = (rect.right - rect.left) - client.right;
                         let frame_height = (rect.bottom - rect.top) - client.bottom;
                         let mut info = MONITORINFO {
@@ -228,23 +221,5 @@ unsafe extern "system" fn window_proc(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::startup_client_size;
-
-    #[test]
-    fn startup_client_keeps_the_design_size_in_app_units() {
-        assert_eq!(startup_client_size(100, None), (980, 560));
-        assert_eq!(startup_client_size(125, None), (1225, 700));
-        assert_eq!(startup_client_size(150, None), (1470, 840));
-        // The same app-unit design at every scale.
-        for percent in [100, 125, 150, 175, 200] {
-            let (width, height) = startup_client_size(percent, None);
-            let factor = percent as f32 / 100.0;
-            assert!((width as f32 / factor - 980.0).abs() < 0.5);
-            assert!((height as f32 / factor - 560.0).abs() < 0.5);
-        }
-        // A smaller work area clamps instead of opening off-screen.
-        assert_eq!(startup_client_size(200, Some((1904, 976))), (1904, 976));
-        assert_eq!(startup_client_size(100, Some((800, 400))), (800, 400));
-    }
-}
+#[path = "tests/window_controls.rs"]
+mod tests;

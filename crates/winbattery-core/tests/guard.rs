@@ -1,7 +1,3 @@
-//! A guard, not a feature: this workspace must never change what Windows does
-//! with power or with devices. If one of these names ever appears under
-//! `crates/*/src`, the machine's behaviour was changed behind the owner's back.
-
 use std::fs;
 use std::path::Path;
 

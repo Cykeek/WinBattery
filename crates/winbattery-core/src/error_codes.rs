@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 macro_rules! catalog {
     ($($name:ident = $text:literal),+ $(,)?) => {
-        /// Stable cause identifiers; never recycle an assigned value.
+
         #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
         pub enum DiagnosticCode {
             $(#[serde(rename = $text)] $name,)+
@@ -73,7 +73,6 @@ catalog! {
 
 impl std::error::Error for DiagnosticCode {}
 
-/// A classified failure with the original diagnostic context retained.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct DiagnosticError {

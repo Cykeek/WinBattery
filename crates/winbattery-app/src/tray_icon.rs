@@ -1,6 +1,3 @@
-//! The notification-area icon, drawn once into an HICON: the accent square and
-//! the battery mark the window uses, at the size the shell asks for.
-
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HGDIOBJ,
@@ -10,12 +7,10 @@ use windows::core::BOOL;
 
 const SIZE: usize = 32;
 
-/// One 32-bit pixel, 0xAARRGGBB, which is BGRA in a top-down DIB.
 fn argb(red: u32, green: u32, blue: u32, alpha: u32) -> u32 {
     (alpha << 24) | (red << 16) | (green << 8) | blue
 }
 
-/// True inside a rounded rectangle whose corners have the given radius.
 fn inside_round(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32, radius: i32) -> bool {
     if x < left || x >= right || y < top || y >= bottom {
         return false;
@@ -39,7 +34,6 @@ fn inside_round(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32, ra
     dx * dx + dy * dy <= radius * radius
 }
 
-/// The tray mark: an accent rounded square carrying a white battery.
 fn pixels(accent: u32) -> Vec<u32> {
     let red = (accent >> 24) & 0xFF;
     let green = (accent >> 16) & 0xFF;
@@ -55,7 +49,7 @@ fn pixels(accent: u32) -> Vec<u32> {
             }
         }
     }
-    // A solid battery reads at 16 px; the window mark can afford an outline.
+
     for y in 12..=20 {
         for x in 8..=21 {
             out[y * SIZE + x] = white;
@@ -90,7 +84,7 @@ pub fn icon(accent: u32) -> Option<HICON> {
         if !bits.is_null() {
             std::ptr::copy_nonoverlapping(rgba.as_ptr(), bits as *mut u32, rgba.len());
         }
-        // The alpha channel carries the shape, so the mask stays clear.
+
         let mask = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, None);
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: BOOL(1),
@@ -106,8 +100,6 @@ pub fn icon(accent: u32) -> Option<HICON> {
     }
 }
 
-/// Verification seam: write the same pixels as a 32-bit BMP so a test can look
-/// at the icon without reading the notification area.
 pub fn write_bmp(accent: u32, path: &std::path::Path) -> std::io::Result<()> {
     let rgba = pixels(accent);
     let mut bytes = Vec::with_capacity(54 + rgba.len() * 4);

@@ -29,9 +29,6 @@ use crate::provider::Provider;
 use crate::record::Store;
 use crate::settings::{self, Settings};
 
-/// How often the worker reads the pack, decides, and (when enforcement asks
-/// for a change) writes. Small enough that the window never shows a value the
-/// machine has already left, large enough that an idle service is quiet.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub enum Command {
@@ -71,8 +68,6 @@ pub enum Command {
     Shutdown,
 }
 
-/// A write to `Inhibit` is a request, not a result. The worker watches the
-/// pack for this long before it calls the stop effective.
 const WRITE_VERIFY_MS: u64 = 30_000;
 const HEALTH_REFRESH_MS: u64 = 5 * 60 * 1000;
 
@@ -146,16 +141,14 @@ pub struct Worker<P = Provider> {
     rate_sample: Option<Sample>,
     rate_flow: ChargeFlow,
     verify: Option<Verify>,
-    /// The measured rate, kept in memory: a line stitched across a service
-    /// restart would be an invention, so the ring starts empty and the card
-    /// says it is collecting.
+
     rates: RateRing,
     rate_last_at_ms: Option<u64>,
-    /// Estimated per-app usage: measured CPU time attributed to measured drain.
+
     app_usage: AppUsageTracker,
     energy: Option<EnergySampler>,
     energy_snapshot: Option<winbattery_core::energy::EnergyTelemetry>,
-    /// The daily record and the seal that vouches for it.
+
     store: Store,
 }
 
@@ -622,9 +615,6 @@ impl<P: ChargeControl> Worker<P> {
         Ok(observed)
     }
 
-    /// The one place a reading replaces the last one. Every reading is also a
-    /// charging sample, so the report and the state can never disagree about
-    /// which tick they came from.
     fn set_state(&mut self, state: ChargeState) {
         let previous = self.charging_report.clone();
         let sample = sample_of(&state);
@@ -673,7 +663,6 @@ impl<P: ChargeControl> Worker<P> {
         self.last_state = Some(state);
     }
 
-    /// A stop is effective only after the pack agreed for the whole window.
     fn check_verification(&mut self, state: &ChargeState, now: u64) {
         let Some(until_ms) = self.verify.as_ref().map(|verify| verify.until_ms) else {
             return;
@@ -698,8 +687,6 @@ impl<P: ChargeControl> Worker<P> {
         }
     }
 
-    /// One reading feeds the charging rate and daily record. The rate belongs
-    /// only to a contiguous session confirmed by the measured report.
     fn observe(&mut self, now: u64) {
         let Some((at, percent, percent_known, ac_online)) = self.last_state.as_ref().map(|state| {
             (
@@ -915,9 +902,7 @@ impl<P: ChargeControl> Worker<P> {
                         && now - energy.measured_at_ms <= 15_000
                 })
                 .cloned(),
-            // The moment the pack was read, not the moment this reply was
-            // built: a snapshot that stamps itself with the reply time hides a
-            // worker that stopped reading, which is what the owner saw.
+
             updated_at_ms: self
                 .last_state
                 .as_ref()
@@ -989,7 +974,7 @@ impl<P: ChargeControl> Worker<P> {
                 self.read_state()
                     .context(Code::FirmwareRead)
                     .context("checking firmware before explicit retry")?;
-                // Charge mode alone cannot confirm a BIOS edit. Never replay the edit.
+
                 if matches!(
                     self.write_uncertain_code,
                     Some(
@@ -1380,10 +1365,6 @@ impl<P: ChargeControl> Worker<P> {
         Response::Mutation(self.mutation.clone())
     }
 
-    /// Write a redacted bundle to a service-owned directory.
-    ///
-    /// The destination is chosen here, never by the caller: a pipe client must
-    /// not be able to aim a LocalSystem write at a path of its choosing.
     pub fn export(&self) -> Result<String> {
         let bundle = redacted_bundle(
             self.status(),
@@ -1475,11 +1456,6 @@ fn spawn_worker_with<P: ChargeControl + 'static>(
             return;
         }
 
-        // The tick is driven by a deadline, never by the channel going quiet.
-        // A window that polls status every three seconds kept `recv_timeout`
-        // from ever expiring, so the worker stopped reading the pack for as
-        // long as the app was open: the page froze at the startup reading and
-        // the limit was never re-evaluated.
         let mut ticker = Ticker::new(TICK_INTERVAL, Instant::now());
         loop {
             if ticker.due(Instant::now()) {
@@ -1610,193 +1586,9 @@ fn diagnostic_code(error: &anyhow::Error) -> Code {
 }
 
 #[cfg(test)]
+#[path = "tests/service.rs"]
 mod tests;
 
 #[cfg(test)]
-mod health_tests {
-    use super::*;
-    use winbattery_core::bios::BiosInventory;
-    use winbattery_core::health::HealthTelemetry;
-    use winbattery_core::provider::ProviderError;
-
-    struct HealthProvider {
-        health: Option<HealthTelemetry>,
-        reads: usize,
-        writes: Vec<ChargeMode>,
-        mode: ChargeMode,
-        fail_read: bool,
-    }
-
-    impl ChargeControl for HealthProvider {
-        fn probe(&mut self) -> Result<Capabilities, ProviderError> {
-            Ok(Capabilities {
-                provider: "test".into(),
-                supports_inhibit: true,
-                supports_auto: true,
-                requires_ac: false,
-                quirks: vec![],
-            })
-        }
-        fn read(&mut self) -> Result<ChargeState, ProviderError> {
-            if self.fail_read {
-                return Err(ProviderError::Read("test unavailable".into()));
-            }
-            Ok(ChargeState {
-                mode: self.mode,
-                percent: 90,
-                percent_known: true,
-                ac_online: true,
-                charging: false,
-                discharging: false,
-                charge_rate_mw: None,
-                remaining_seconds: None,
-                remaining_mwh: None,
-                full_charge_mwh: None,
-                windows_code: None,
-                bios: None,
-                read_at_ms: now_ms(),
-            })
-        }
-        fn read_health(&mut self) -> Option<HealthTelemetry> {
-            self.reads += 1;
-            self.health.clone()
-        }
-        fn write_mode(&mut self, mode: ChargeMode) -> Result<(), ProviderError> {
-            self.writes.push(mode);
-            self.mode = mode;
-            Ok(())
-        }
-        fn read_inventory(&mut self) -> Result<BiosInventory, ProviderError> {
-            Err(ProviderError::Inventory("test unavailable".into()))
-        }
-    }
-
-    fn worker() -> Worker<HealthProvider> {
-        Worker::initialize(
-            HealthProvider {
-                health: Some(HealthTelemetry {
-                    designed_capacity_mwh: Some(40_000),
-                    full_charge_capacity_mwh: Some(32_000),
-                    cycles: Some(181),
-                    read_at_ms: now_ms(),
-                }),
-                reads: 0,
-                writes: vec![],
-                mode: ChargeMode::Auto,
-                fail_read: false,
-            },
-            Settings {
-                stop: 80,
-                policy: BiosPolicy::Always,
-            },
-            |_| Ok(()),
-            Store::disabled(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn old_status_json_has_unknown_health() {
-        let status: StatusSnapshot = serde_json::from_str(
-            r#"{
-            "protocol_version":3,"service_version":"test","provider":null,"state":null,
-            "band_stop":80,"band_resume":75,"policy":"always","effective":"monitor",
-            "conflict":{"state":"clear"},"bios_features":[],
-            "last_error":null,"updated_at_ms":1000
-        }"#,
-        )
-        .unwrap();
-        assert!(status.health.is_none());
-    }
-
-    #[test]
-    fn health_cache_bounds_attempts_and_clears_failed_or_replaced_readings() {
-        let mut worker = worker();
-        let first = worker.provider.reads;
-        assert!(worker.status().health.is_some());
-        worker.tick(false).unwrap();
-        worker.tick(false).unwrap();
-        assert_eq!(worker.provider.reads, first);
-        worker.health_attempt_at_ms = None;
-        worker.provider.health = None;
-        worker.tick(false).unwrap();
-        assert!(worker.status().health.is_none());
-        assert_eq!(worker.provider.reads, first + 1);
-        assert!(worker.status().last_error.is_none());
-        worker.tick(false).unwrap();
-        assert_eq!(worker.provider.reads, first + 1);
-        worker.health_attempt_at_ms = None;
-        worker.provider.health = Some(HealthTelemetry {
-            designed_capacity_mwh: Some(50_000),
-            full_charge_capacity_mwh: Some(45_000),
-            cycles: None,
-            read_at_ms: now_ms(),
-        });
-        worker.tick(false).unwrap();
-        assert_eq!(worker.status().health.unwrap().percent(), Some(90.0));
-    }
-
-    #[test]
-    fn health_age_is_independent_and_never_changes_enforcement_evidence() {
-        let mut worker = worker();
-        worker.health.as_mut().unwrap().read_at_ms =
-            now_ms() - winbattery_core::health::MAX_AGE_MS - 1;
-        assert!(worker.status().health.is_none());
-        worker.provider.health = None;
-        worker.health_attempt_at_ms = None;
-        worker.tick(true).unwrap();
-        let status = worker.status();
-        assert!(status.health.is_none());
-        assert!(status.last_error.is_none());
-        assert_eq!(
-            status.effective,
-            winbattery_core::policy::EffectiveMode::Enforce
-        );
-        assert_eq!(status.state.unwrap().full_charge_mwh, None);
-        assert_eq!(worker.provider.writes, [ChargeMode::Inhibit]);
-    }
-
-    #[test]
-    fn health_stale_future_and_control_failure_clear_cached_measurements() {
-        let mut worker = worker();
-        for at in [
-            0,
-            now_ms() - winbattery_core::health::MAX_AGE_MS - 1,
-            now_ms() + 60_000,
-        ] {
-            worker.provider.health.as_mut().unwrap().read_at_ms = at;
-            worker.health_attempt_at_ms = None;
-            worker.tick(false).unwrap();
-            assert!(worker.status().health.is_none());
-            assert!(worker.status().last_error.is_none());
-        }
-        worker.provider.health.as_mut().unwrap().read_at_ms = now_ms();
-        worker.health_attempt_at_ms = None;
-        worker.tick(false).unwrap();
-        assert!(worker.status().health.is_some());
-        worker.provider.fail_read = true;
-        assert!(worker.tick(false).is_err());
-        assert!(worker.status().health.is_none());
-        assert!(worker.status().last_error.is_some());
-        assert!(worker.provider.writes.is_empty());
-    }
-
-    #[test]
-    fn health_cache_refreshes_at_its_age_bound_and_keeps_its_original_sample_time() {
-        let mut worker = worker();
-        let initial = worker.health.clone().unwrap();
-        let attempt = worker.health_attempt_at_ms.unwrap();
-        worker.refresh_health(attempt + HEALTH_REFRESH_MS - 1);
-        assert_eq!(worker.provider.reads, 1);
-        assert_eq!(
-            worker.health.as_ref().unwrap().read_at_ms,
-            initial.read_at_ms
-        );
-        worker.provider.health = None;
-        worker.refresh_health(attempt + HEALTH_REFRESH_MS);
-        assert_eq!(worker.provider.reads, 2);
-        assert!(worker.health.is_none());
-        worker.refresh_health(attempt + HEALTH_REFRESH_MS + 1);
-        assert_eq!(worker.provider.reads, 2);
-    }
-}
+#[path = "tests/service_health.rs"]
+mod health_tests;

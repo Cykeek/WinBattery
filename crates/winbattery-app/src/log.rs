@@ -1,11 +1,3 @@
-//! Development logging for the app.
-//!
-//! Compiled in only under the `dev-logs` feature (`build.ps1 -Dev`).
-//! Events go to a bounded channel drained by one writer thread, so logging
-//! can never block the UI or a pipe request; a full queue drops events and
-//! the writer reports the drop count as its own line. Files rotate at 10 MiB
-//! keeping five generations: `%LOCALAPPDATA%\WinBattery\app-dev.log[.N]`.
-
 #[cfg(any(feature = "dev-logs", test))]
 use std::fs::{File, OpenOptions};
 #[cfg(any(feature = "dev-logs", test))]
@@ -195,11 +187,7 @@ pub fn spawn_dev_console() {
         if !viewer.exists() {
             return;
         }
-        // This app is a windows-subsystem binary, so it owns no console and its
-        // standard handles are invalid. A child started through Command would
-        // inherit those handles and print into nothing, leaving a titled but
-        // empty console window. ShellExecuteW opens the viewer through the
-        // shell, which gives it a real console and valid stdout.
+
         let file: Vec<u16> = viewer
             .as_os_str()
             .encode_wide()
@@ -377,61 +365,5 @@ impl RotatingWriter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "winbattery-devlog-{name}-{}-{stamp}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn rotating_writer_bounds_files_and_keeps_newest_lines() {
-        let base = scratch("rotation");
-        let path = base.join("nested").join("app-dev.log");
-        let mut writer = RotatingWriter::new(path.clone(), 200, 3);
-        for index in 0..120 {
-            writer
-                .write_line(&format!("line-{index:03} {}\n", "x".repeat(20)))
-                .expect("write");
-        }
-        writer.flush();
-        let newest = std::fs::read_to_string(&path).expect("newest log");
-        assert!(
-            newest.contains("line-119"),
-            "newest lines retained: {newest}"
-        );
-        assert!(!newest.contains("line-000"), "oldest lines rotated away");
-        for generation in 1..=3 {
-            let rotated = rotated_path(&path, generation);
-            assert!(rotated.exists(), "generation {generation} retained");
-            assert!(std::fs::metadata(&rotated).expect("meta").len() <= 200 + 64);
-        }
-        assert!(!rotated_path(&path, 4).exists(), "generations bounded");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn rotating_writer_creates_missing_parent_and_recovers_after_rotation() {
-        let base = scratch("parent");
-        let path = base.join("deep").join("deeper").join("app-dev.log");
-        let mut writer = RotatingWriter::new(path.clone(), 40, 2);
-        writer
-            .write_line("first line that is long\n")
-            .expect("write");
-        writer
-            .write_line("second line that is long\n")
-            .expect("write");
-        writer.flush();
-        assert!(rotated_path(&path, 1).exists());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
+#[path = "tests/log.rs"]
+mod tests;
